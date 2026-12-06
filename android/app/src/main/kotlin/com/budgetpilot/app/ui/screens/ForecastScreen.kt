@@ -778,7 +778,7 @@ fun ForecastSectionContent(
                         SimpleDropdown(
                             label = "Type",
                             selectedLabel = debtCat,
-                            options = listOf("Credit Card", "Student Loan", "Auto Loan", "Personal Loan").map { it to it },
+                            options = listOf("Credit Card", "Student Loan", "Miscellaneous", "Auto Loan", "Personal Loan").map { it to it },
                             onSelected = { debtCat = it },
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

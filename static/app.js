@@ -391,8 +391,12 @@
     const txs = snap.recent_transactions || [];
     const totalInv = (snap.investments || []).reduce((a, b) => a + Number(b.balance || 0), 0);
     const totalDebt = Number(dc.total_debt || 0);
-    const totalCards = (snap.debts || []).filter((d) => d.category === "Credit Card").reduce((a, b) => a + Number(b.balance || 0), 0);
-    const totalLoans = (snap.debts || []).filter((d) => d.category !== "Credit Card").reduce((a, b) => a + Number(b.balance || 0), 0);
+    const totalCards = (snap.debts || []).filter((d) => String(d.category || "").toLowerCase() === "credit card").reduce((a, b) => a + Number(b.balance || 0), 0);
+    const totalLoans = (snap.debts || []).filter((d) => String(d.category || "").toLowerCase() === "student loan").reduce((a, b) => a + Number(b.balance || 0), 0);
+    const totalMiscDebts = (snap.debts || []).filter((d) => {
+      const cat = String(d.category || "").toLowerCase();
+      return cat !== "credit card" && cat !== "student loan";
+    }).reduce((a, b) => a + Number(b.balance || 0), 0);
     const mtdSpend = Number(anSum.mtd_total_spend ?? an.total_mtd_spend ?? 0);
     const totalBudget = Number(anSum.total_monthly_budget ?? an.total_monthly_budget ?? 1);
     const dailySafe = Number(anSum.daily_safe_to_spend ?? an.daily_safe_to_spend ?? 0);
@@ -455,6 +459,7 @@
             </div>
             <div class="rm-budget-row"><div style="flex:1;font-weight:500;">Credit Cards</div><div class="num" style="font-weight:600;color:#fb7185;">${fmtMoney(totalCards)}</div></div>
             <div class="rm-budget-row"><div style="flex:1;font-weight:500;">Student Loans (Nelnet)</div><div class="num" style="font-weight:600;">${fmtMoney(totalLoans)}</div></div>
+            ${totalMiscDebts > 0 ? `<div class="rm-budget-row"><div style="flex:1;font-weight:500;">Miscellaneous</div><div class="num" style="font-weight:600;color:#fbbf24;">${fmtMoney(totalMiscDebts)}</div></div>` : ""}
             <div class="rm-budget-row"><div style="flex:1;font-weight:500;">Investments (Fidelity)</div><div class="num" style="font-weight:600;color:#34d399;">${fmtMoney(totalInv)}</div></div>
             <div class="rm-budget-row">
               <div style="flex:1;font-weight:600;">Net Worth</div>

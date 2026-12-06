@@ -460,7 +460,9 @@ def run_coach_agent(
     )
 
     contents: List[Dict[str, Any]] = []
-    for msg in chat_history[-12:]:
+    for msg in chat_history[-10:]:
+        if str(msg.get("model") or "").strip().lower() in ("local-fallback", "error"):
+            continue
         role = "model" if msg.get("role") == "assistant" else "user"
         txt = str(msg.get("content") or "").strip()
         if not txt:
@@ -479,29 +481,42 @@ def run_coach_agent(
     staged_actions: List[Dict[str, Any]] = []
     turn_created_action_ids = set()
 
-    model_candidates = [model] + [
-        m for m in ("gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon") if m != model
-    ]
+    # Primary Gemini 4 model + verified independent-quota fallbacks so 429/503 RPM bursts never drop a turn
+    fallback_pool = (
+        "gemini-4-hydrogen",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-lite-latest",
+    )
+    model_candidates = [model] + [m for m in fallback_pool if m != model]
 
     for _step in range(6):
         body, err = None, ""
         used_model = model
         for cand in model_candidates:
-            body, err = _call_gemini_with_tools(api_key, cand, system_prompt, contents, thinking_level=thinking_level)
+            # Only pass thinking_level to Gemini 4 / 3-pro models that support it
+            cand_thinking = thinking_level if cand.startswith("gemini-4") else "AUTO"
+            body, err = _call_gemini_with_tools(
+                api_key, cand, system_prompt, contents, thinking_level=cand_thinking, timeout=35.0
+            )
             if body and not err:
                 used_model = cand
                 model = cand
                 break
-            if err and ("503" in err or "429" in err or "timed out" in err.lower() or "high demand" in err.lower()):
+            if err and ("503" in err or "429" in err or "404" in err or "timed out" in err.lower() or "high demand" in err.lower()):
+                time.sleep(0.5)
                 continue
             break
 
         if err or not body:
-            fallback_reply, used = chat_with_coach(user_message, chat_history, snapshot, settings)
-            clean_fallback = re.sub(r"^\*\(Local Analytics Mode[^)]*\)\*\s*", "", fallback_reply).strip()
-            return clean_fallback, used, {
+            short_err = (err or "Unknown API error").splitlines()[0][:200]
+            return (
+                f"I couldn't reach Gemini right now to answer your message ({short_err}). "
+                "Please wait a few seconds and try again."
+            ), "error", {
                 "tool_steps": tool_steps,
                 "visualizations": visualizations,
+                "pending_actions": staged_actions,
             }
 
         candidates = body.get("candidates") or []

@@ -166,12 +166,18 @@ fun OverviewScreen(
 
         // 3. Clean Expandable Accounts Card
         item {
-            val cards = snap.debts.filter { it.category == "Credit Card" }
-            val loans = snap.debts.filter { it.category != "Credit Card" }
+            val cards = snap.debts.filter { it.category.equals("Credit Card", ignoreCase = true) }
+            val loans = snap.debts.filter { it.category.equals("Student Loan", ignoreCase = true) }
+            val miscDebts = snap.debts.filter {
+                !it.category.equals("Credit Card", ignoreCase = true) &&
+                    !it.category.equals("Student Loan", ignoreCase = true)
+            }
             val cardsTotal = cards.sumOf { it.balance }
             val loansTotal = loans.sumOf { it.balance }
+            val miscTotal = miscDebts.sumOf { it.balance }
             var expCards by remember { mutableStateOf(false) }
             var expLoans by remember { mutableStateOf(false) }
+            var expMisc by remember { mutableStateOf(false) }
             var expInv by remember { mutableStateOf(false) }
 
             SectionCard {
@@ -224,6 +230,27 @@ fun OverviewScreen(
                     }
                 }
                 HorizontalDivider(color = BorderHairline)
+
+                if (miscDebts.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clickable { expMisc = !expMisc }.padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("Miscellaneous", style = MaterialTheme.typography.bodyMedium)
+                        Text("${fmtMoney(miscTotal)}  ${if (expMisc) "▴" else "▾"}", fontWeight = FontWeight.SemiBold, color = Color(0xFFFBBF24))
+                    }
+                    AnimatedVisibility(visible = expMisc) {
+                        Column(Modifier.padding(start = 10.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            miscDebts.forEach { m ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(m.name, style = MaterialTheme.typography.bodySmall, color = InkSecondary, modifier = Modifier.weight(1f))
+                                    Text(fmtMoney(m.balance), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = BorderHairline)
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth().clickable { expInv = !expInv }.padding(vertical = 8.dp),
