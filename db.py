@@ -1,0 +1,1140 @@
+"""SQLite persistence layer, schema initialization, auto-categorizer, and demo seeder."""
+
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
+import os
+import random
+import secrets
+import sqlite3
+from typing import Any, Dict, Iterator, List, Optional
+
+
+DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "finance.db")
+
+DEFAULT_BUDGETS = [
+    ("Housing & Rent", 1550.0, "essential"),
+    ("Utilities", 175.0, "essential"),
+    ("Groceries", 420.0, "essential"),
+    ("Transportation", 220.0, "essential"),
+    ("Healthcare", 100.0, "essential"),
+    ("Insurance", 140.0, "essential"),
+    ("Dining Out", 240.0, "discretionary"),
+    ("Delivery & Coffee", 110.0, "discretionary"),
+    ("Shopping", 160.0, "discretionary"),
+    ("Entertainment", 100.0, "discretionary"),
+    ("Subscriptions", 65.0, "discretionary"),
+    ("Travel & Rideshare", 80.0, "discretionary"),
+    ("Personal Care", 60.0, "discretionary"),
+    ("Other", 75.0, "discretionary"),
+]
+
+CATEGORY_KEYWORDS = {
+    "Groceries": [
+        "trader joe", "whole foods", "kroger", "safeway", "ralphs", "aldi", "costco",
+        "walmart", "sprouts", "publix", "wegmans", "h-e-b", "heb", "market", "grocery", "target grocery",
+    ],
+    "Delivery & Coffee": [
+        "doordash", "uber eats", "ubereats", "grubhub", "postmates", "instacart",
+        "starbucks", "dunkin", "peet", "philz", "blue bottle", "coffee", "cafe", "boba", "dutch bros",
+    ],
+    "Dining Out": [
+        "chipotle", "mcdonald", "chick-fil-a", "taco bell", "sweetgreen", "panera",
+        "cava", "shake shack", "in-n-out", "panda express", "pizza", "sushi", "ramen",
+        "grill", "bistro", "kitchen", "restaurant", "diner", "bar ", "pub", "tavern", "burger", "tacos",
+    ],
+    "Travel & Rideshare": [
+        "uber", "lyft", "lime", "bird", "airbnb", "delta", "united", "american air", "southwest", "hotel",
+    ],
+    "Transportation": [
+        "shell", "chevron", "exxon", "mobil", "bp ", "arco", "gas", "fuel", "metro",
+        "bart", "mta", "transit", "parking", "fastrak", "ezpass", "autozone", "jiffy lube",
+    ],
+    "Subscriptions": [
+        "netflix", "spotify", "hulu", "disney+", "apple.com/bill", "icloud", "youtube",
+        "chatgpt", "openai", "claude", "amazon prime", "gym", "planet fitness", "equinox", "audible",
+    ],
+    "Shopping": [
+        "amazon", "target", "best buy", "apple store", "nike", "zara", "uniqlo", "h&m",
+        "nordstrom", "sephora", "ikea", "home depot", "lowe's", "etsy", "ebay", "clothing",
+    ],
+    "Utilities": [
+        "pg&e", "pge", "edison", "coned", "comcast", "xfinity", "verizon", "at&t",
+        "t-mobile", "spectrum", "electric", "water", "internet", "fiber", "gas bill",
+    ],
+    "Healthcare": [
+        "cvs", "walgreens", "pharmacy", "dental", "doctor", "clinic", "hospital", "optometry", "copay",
+    ],
+    "Entertainment": [
+        "amc", "regal", "cinema", "movie", "ticketmaster", "stubhub", "steam", "playstation",
+        "xbox", "nintendo", "concert", "bowling", "arcade",
+    ],
+    "Housing & Rent": ["rent", "apartments", "lease", "property management", "landlord"],
+    "Insurance": ["geico", "progressive", "state farm", "allstate", "lemonade", "insurance"],
+    "Personal Care": ["barber", "salon", "haircut", "spa", "ulta", "laundry", "dry clean"],
+}
+
+
+def infer_category(text: str) -> str:
+    """Infer a budget category from a merchant name or bank notification text."""
+    lower = (text or "").lower()
+    for category, keywords in CATEGORY_KEYWORDS.items():
+        for kw in keywords:
+            if kw in lower:
+                return category
+    return "Other"
+
+
+class FinanceDB:
+    def __init__(self, db_path: str = DEFAULT_DB_PATH):
+        self.db_path = db_path
+        self.init_db()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS profile (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    pay_type TEXT NOT NULL DEFAULT 'salary',
+                    gross_annual REAL NOT NULL DEFAULT 78000,
+                    hourly_rate REAL NOT NULL DEFAULT 37.5,
+                    hours_per_week REAL NOT NULL DEFAULT 40,
+                    pay_frequency TEXT NOT NULL DEFAULT 'biweekly',
+                    filing_status TEXT NOT NULL DEFAULT 'single',
+                    state TEXT NOT NULL DEFAULT 'CA',
+                    local_tax_pct REAL NOT NULL DEFAULT 0.0,
+                    retirement_401k_pct REAL NOT NULL DEFAULT 4.0,
+                    health_insurance_per_paycheck REAL NOT NULL DEFAULT 85.0,
+                    hsa_per_paycheck REAL NOT NULL DEFAULT 0.0,
+                    other_pretax_per_paycheck REAL NOT NULL DEFAULT 0.0,
+                    posttax_per_paycheck REAL NOT NULL DEFAULT 0.0,
+                    target_city TEXT NOT NULL DEFAULT 'Austin, TX / Metro Area',
+                    candidate_rent REAL NOT NULL DEFAULT 1550.0,
+                    utilities_monthly REAL NOT NULL DEFAULT 175.0,
+                    non_rent_essentials REAL NOT NULL DEFAULT 750.0,
+                    extra_debt_payment REAL NOT NULL DEFAULT 400.0,
+                    debt_strategy TEXT NOT NULL DEFAULT 'avalanche',
+                    is_demo_data INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS debts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'Credit Card',
+                    balance REAL NOT NULL,
+                    apr REAL NOT NULL,
+                    min_payment REAL NOT NULL,
+                    due_day INTEGER NOT NULL DEFAULT 15,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS budgets (
+                    category TEXT PRIMARY KEY,
+                    monthly_limit REAL NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'discretionary'
+                );
+
+                CREATE TABLE IF NOT EXISTS transactions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    date TEXT NOT NULL,
+                    merchant TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    amount REAL NOT NULL,
+                    tx_type TEXT NOT NULL DEFAULT 'expense',
+                    source TEXT NOT NULL DEFAULT 'manual',
+                    notes TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(date DESC);
+                CREATE INDEX IF NOT EXISTS idx_tx_category ON transactions(category);
+
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    model TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS daily_summaries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    summary_date TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    model TEXT DEFAULT '',
+                    pushed_to_phone INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS notification_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    priority TEXT NOT NULL DEFAULT 'default',
+                    status TEXT NOT NULL,
+                    error TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS processed_emails (
+                    uid_key TEXT PRIMARY KEY,
+                    subject TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    parsed_summary TEXT NOT NULL,
+                    processed_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS cdc_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    table_name TEXT NOT NULL,
+                    op TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_tx_insert
+                AFTER INSERT ON transactions
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES (
+                        'transactions', 'INSERT', CAST(NEW.id AS TEXT),
+                        json_object(
+                            'id', NEW.id, 'date', NEW.date, 'merchant', NEW.merchant,
+                            'category', NEW.category, 'amount', NEW.amount,
+                            'tx_type', NEW.tx_type, 'source', NEW.source, 'notes', NEW.notes
+                        )
+                    );
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_tx_delete
+                AFTER DELETE ON transactions
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES ('transactions', 'DELETE', CAST(OLD.id AS TEXT), json_object('id', OLD.id));
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_debt_insert
+                AFTER INSERT ON debts
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES (
+                        'debts', 'INSERT', CAST(NEW.id AS TEXT),
+                        json_object(
+                            'id', NEW.id, 'name', NEW.name, 'category', NEW.category,
+                            'balance', NEW.balance, 'apr', NEW.apr, 'min_payment', NEW.min_payment
+                        )
+                    );
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_debt_update
+                AFTER UPDATE ON debts
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES (
+                        'debts', 'UPDATE', CAST(NEW.id AS TEXT),
+                        json_object(
+                            'id', NEW.id, 'name', NEW.name, 'category', NEW.category,
+                            'balance', NEW.balance, 'apr', NEW.apr, 'min_payment', NEW.min_payment
+                        )
+                    );
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_budget_upsert
+                AFTER INSERT ON budgets
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES (
+                        'budgets', 'UPSERT', NEW.category,
+                        json_object('category', NEW.category, 'monthly_limit', NEW.monthly_limit, 'kind', NEW.kind)
+                    );
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_budget_update
+                AFTER UPDATE ON budgets
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES (
+                        'budgets', 'UPSERT', NEW.category,
+                        json_object('category', NEW.category, 'monthly_limit', NEW.monthly_limit, 'kind', NEW.kind)
+                    );
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_chat_insert
+                AFTER INSERT ON chat_messages
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES (
+                        'chat_messages', 'INSERT', CAST(NEW.id AS TEXT),
+                        json_object(
+                            'id', NEW.id, 'role', NEW.role, 'content', NEW.content,
+                            'model', NEW.model, 'created_at', NEW.created_at,
+                            'artifacts_json', COALESCE(NEW.artifacts_json, '')
+                        )
+                    );
+                END;
+
+                CREATE TABLE IF NOT EXISTS plaid_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    institution_name TEXT NOT NULL,
+                    item_type TEXT NOT NULL DEFAULT 'bank',
+                    access_token TEXT NOT NULL UNIQUE,
+                    cursor TEXT NOT NULL DEFAULT '',
+                    last_synced TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS investments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_name TEXT NOT NULL,
+                    institution_name TEXT NOT NULL DEFAULT '',
+                    account_type TEXT NOT NULL DEFAULT 'brokerage',
+                    balance REAL NOT NULL DEFAULT 0.0,
+                    cost_basis REAL NOT NULL DEFAULT 0.0,
+                    holdings_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS pending_actions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    action TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    result_json TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    resolved_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_pending_action_insert
+                AFTER INSERT ON pending_actions
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES (
+                        'pending_actions', 'INSERT', CAST(NEW.id AS TEXT),
+                        json_object(
+                            'id', NEW.id, 'action', NEW.action, 'summary', NEW.summary,
+                            'payload_json', NEW.payload_json, 'status', NEW.status,
+                            'result_json', NEW.result_json, 'created_at', NEW.created_at
+                        )
+                    );
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_pending_action_update
+                AFTER UPDATE ON pending_actions
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES (
+                        'pending_actions', 'UPDATE', CAST(NEW.id AS TEXT),
+                        json_object(
+                            'id', NEW.id, 'action', NEW.action, 'summary', NEW.summary,
+                            'payload_json', NEW.payload_json, 'status', NEW.status,
+                            'result_json', NEW.result_json, 'resolved_at', NEW.resolved_at
+                        )
+                    );
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_debt_delete
+                AFTER DELETE ON debts
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES ('debts', 'DELETE', CAST(OLD.id AS TEXT), json_object('id', OLD.id, 'name', OLD.name));
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_tx_update
+                AFTER UPDATE ON transactions
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES (
+                        'transactions', 'UPDATE', CAST(NEW.id AS TEXT),
+                        json_object(
+                            'id', NEW.id, 'date', NEW.date, 'merchant', NEW.merchant,
+                            'category', NEW.category, 'amount', NEW.amount,
+                            'tx_type', NEW.tx_type, 'source', NEW.source, 'notes', NEW.notes
+                        )
+                    );
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_budget_delete
+                AFTER DELETE ON budgets
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES ('budgets', 'DELETE', OLD.category, json_object('category', OLD.category));
+                END;
+                """
+            )
+
+            # Auto-migrate chat_messages.artifacts_json
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(chat_messages)").fetchall()}
+            if "artifacts_json" not in cols:
+                conn.execute("ALTER TABLE chat_messages ADD COLUMN artifacts_json TEXT NOT NULL DEFAULT ''")
+
+            # Auto-migrate legacy single plaid_access_token into plaid_items
+            tok_row = conn.execute("SELECT value FROM settings WHERE key = 'plaid_access_token'").fetchone()
+            if tok_row and (tok_row["value"] or "").strip():
+                inst_row = conn.execute("SELECT value FROM settings WHERE key = 'plaid_institution_name'").fetchone()
+                cur_row = conn.execute("SELECT value FROM settings WHERE key = 'plaid_cursor'").fetchone()
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO plaid_items (institution_name, item_type, access_token, cursor, last_synced, created_at)
+                    VALUES (?, 'bank', ?, ?, '', ?)
+                    """,
+                    (
+                        (inst_row["value"] if inst_row and inst_row["value"] else "Chase"),
+                        tok_row["value"].strip(),
+                        (cur_row["value"] if cur_row and cur_row["value"] else ""),
+                        datetime.now().isoformat(timespec="seconds"),
+                    ),
+                )
+
+            # Ensure singleton profile exists
+            row = conn.execute("SELECT id FROM profile WHERE id = 1").fetchone()
+            if not row:
+                self._seed_demo_data(conn)
+
+            # Ensure webhook secret & default settings exist
+            default_settings = {
+                "gemini_api_key": os.environ.get("GEMINI_API_KEY", ""),
+                "gemini_model": "gemini-4-hydrogen",
+                "gemini_thinking_level": "AUTO",
+                "ntfy_enabled": "0",
+                "ntfy_server": "https://ntfy.sh",
+                "ntfy_topic": os.environ.get("NTFY_TOPIC", f"budgetpilot-{secrets.token_hex(4)}"),
+                "ntfy_alert_mode": "every_purchase",
+                "daily_summary_enabled": "1",
+                "daily_summary_time": "20:00",
+                "webhook_token": secrets.token_urlsafe(18),
+                "plaid_env": "production",
+                "plaid_client_id": "",
+                "plaid_secret": "",
+                "plaid_access_token": "",
+                "plaid_link_token": "",
+                "plaid_cursor": "",
+                "plaid_institution_name": "",
+                "plaid_poll_minutes": "15",
+                "email_enabled": "0",
+                "email_imap_host": "imap.gmail.com",
+                "email_imap_port": "993",
+                "email_username": "",
+                "email_password": "",
+                "email_folder": "INBOX",
+                "email_poll_minutes": "5",
+                "email_lookback_days": "7",
+                "email_sender_filter": "chase,americanexpress,amex,capitalone,bankofamerica,citi,discover,wellsfargo,alerts",
+            }
+            for k, v in default_settings.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v)
+                )
+
+    def _seed_demo_data(self, conn: sqlite3.Connection) -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO profile (
+                id, pay_type, gross_annual, hourly_rate, hours_per_week, pay_frequency,
+                filing_status, state, local_tax_pct, retirement_401k_pct,
+                health_insurance_per_paycheck, hsa_per_paycheck, other_pretax_per_paycheck,
+                posttax_per_paycheck, target_city, candidate_rent, utilities_monthly,
+                non_rent_essentials, extra_debt_payment, debt_strategy, is_demo_data, updated_at
+            ) VALUES (
+                1, 'salary', 78000, 37.5, 40, 'biweekly',
+                'single', 'CA', 0.0, 4.0,
+                85.0, 0.0, 0.0,
+                0.0, 'Los Angeles / Metro (Demo)', 1550.0, 175.0,
+                740.0, 450.0, 'avalanche', 1, ?
+            )
+            """,
+            (now,),
+        )
+
+        conn.execute("DELETE FROM budgets")
+        conn.executemany(
+            "INSERT INTO budgets (category, monthly_limit, kind) VALUES (?, ?, ?)",
+            DEFAULT_BUDGETS,
+        )
+
+        conn.execute("DELETE FROM debts")
+        demo_debts = [
+            ("Chase Sapphire Card", "Credit Card", 7850.0, 24.99, 235.0, 14, now),
+            ("Amex Everyday Card", "Credit Card", 4300.0, 22.49, 130.0, 21, now),
+            ("Personal Consolidation Loan", "Personal Loan", 6400.0, 12.90, 210.0, 5, now),
+            ("Auto Loan", "Auto Loan", 9200.0, 6.80, 295.0, 28, now),
+        ]
+        conn.executemany(
+            """
+            INSERT INTO debts (name, category, balance, apr, min_payment, due_day, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            demo_debts,
+        )
+
+        # Generate deterministic 45-day realistic spending history up to today
+        # with realistic weekend dining/delivery spikes & post-payday shopping
+        conn.execute("DELETE FROM transactions")
+        rng = random.Random(42)
+        today = date.today()
+        tx_rows = []
+
+        for offset in range(44, -1, -1):
+            d = today - timedelta(days=offset)
+            d_str = d.isoformat()
+            is_wk = d.weekday() in (4, 5, 6)
+            is_payday_win = 1 <= d.day <= 3 or 15 <= d.day <= 17
+
+            # Fixed monthly bills on early days of month
+            if d.day == 1:
+                tx_rows.append((d_str, "Sample Utilities & Internet", "Utilities", 168.50, "expense", "demo", "Monthly bill", now))
+                tx_rows.append((d_str, "GEICO Auto & Renters", "Insurance", 138.00, "expense", "demo", "Monthly policy", now))
+            if d.day == 5:
+                tx_rows.append((d_str, "Spotify + Netflix + Cloud", "Subscriptions", 48.97, "expense", "demo", "Recurring subs", now))
+            if d.day == 18:
+                tx_rows.append((d_str, "Gym Membership", "Subscriptions", 39.99, "expense", "demo", "Recurring", now))
+
+            # Groceries roughly every 5 days
+            if offset % 5 == 1:
+                amt = round(rng.uniform(52.0, 96.0), 2)
+                merch = rng.choice(["Trader Joe's", "Ralphs Grocery", "Aldi Market", "Sprouts"])
+                tx_rows.append((d_str, merch, "Groceries", amt, "expense", "demo", "", now))
+
+            # Gas/Transit every ~7 days
+            if offset % 7 == 2:
+                amt = round(rng.uniform(38.0, 58.0), 2)
+                tx_rows.append((d_str, rng.choice(["Shell Gas", "Chevron", "Metro Transit"]), "Transportation", amt, "expense", "demo", "", now))
+
+            # Coffee/Delivery frequently
+            if rng.random() < (0.58 if is_wk else 0.38):
+                is_deliv = rng.random() < (0.55 if is_wk else 0.28)
+                if is_deliv:
+                    amt = round(rng.uniform(22.0, 39.0), 2)
+                    merch = rng.choice(["DoorDash", "Uber Eats", "Grubhub"])
+                else:
+                    amt = round(rng.uniform(5.75, 9.50), 2)
+                    merch = rng.choice(["Starbucks", "Local Coffee Roasters", "Philz Coffee"])
+                tx_rows.append((d_str, merch, "Delivery & Coffee", amt, "expense", "demo", "", now))
+
+            # Dining out — clearly elevated on weekends!
+            if rng.random() < (0.78 if is_wk else 0.28):
+                amt = round(rng.uniform(28.0, 68.0) if is_wk else rng.uniform(13.5, 22.0), 2)
+                merch = rng.choice(["Chipotle", "Local Ramen Bar", "Taco Spot", "Sweetgreen", "Neighborhood Bistro", "Sushi House"])
+                tx_rows.append((d_str, merch, "Dining Out", amt, "expense", "demo", "", now))
+
+            # Post-payday shopping surges
+            if is_payday_win and rng.random() < 0.65:
+                amt = round(rng.uniform(42.0, 118.0), 2)
+                merch = rng.choice(["Amazon Marketplace", "Target", "Best Buy", "Uniqlo"])
+                tx_rows.append((d_str, merch, "Shopping", amt, "expense", "demo", "Impulse purchase", now))
+            elif rng.random() < 0.14:
+                amt = round(rng.uniform(16.0, 44.0), 2)
+                tx_rows.append((d_str, rng.choice(["Amazon", "Target"]), "Shopping", amt, "expense", "demo", "", now))
+
+            # Occasional rideshare / entertainment on weekends
+            if is_wk and rng.random() < 0.25:
+                cat = rng.choice(["Travel & Rideshare", "Entertainment"])
+                merch = "Uber Trip" if cat == "Travel & Rideshare" else rng.choice(["AMC Theatres", "Bowling Night", "Concert Bar"])
+                amt = round(rng.uniform(18.0, 42.0), 2)
+                tx_rows.append((d_str, merch, cat, amt, "expense", "demo", "", now))
+
+        conn.executemany(
+            """
+            INSERT INTO transactions (date, merchant, category, amount, tx_type, source, notes, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            tx_rows,
+        )
+
+    def reset_to_demo(self) -> None:
+        with self._connect() as conn:
+            self._seed_demo_data(conn)
+            conn.execute("DELETE FROM chat_messages")
+            conn.execute("DELETE FROM daily_summaries")
+
+    def wipe_demo_for_fresh_start(self) -> None:
+        """Clear sample transactions & debts while keeping category budget templates."""
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute("DELETE FROM transactions")
+            conn.execute("DELETE FROM debts")
+            conn.execute("DELETE FROM chat_messages")
+            conn.execute("DELETE FROM daily_summaries")
+            conn.execute(
+                "UPDATE profile SET is_demo_data = 0, target_city = '', updated_at = ? WHERE id = 1",
+                (now,),
+            )
+
+    # ------------------------------------------------------------------
+    # Profile
+    # ------------------------------------------------------------------
+    def get_profile(self) -> Dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM profile WHERE id = 1").fetchone()
+            return dict(row) if row else {}
+
+    def update_profile(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        allowed = {
+            "pay_type",
+            "gross_annual",
+            "hourly_rate",
+            "hours_per_week",
+            "pay_frequency",
+            "filing_status",
+            "state",
+            "local_tax_pct",
+            "retirement_401k_pct",
+            "health_insurance_per_paycheck",
+            "hsa_per_paycheck",
+            "other_pretax_per_paycheck",
+            "posttax_per_paycheck",
+            "target_city",
+            "candidate_rent",
+            "utilities_monthly",
+            "non_rent_essentials",
+            "extra_debt_payment",
+            "debt_strategy",
+            "is_demo_data",
+        }
+        updates = {k: v for k, v in data.items() if k in allowed}
+        if not updates:
+            return self.get_profile()
+
+        # Once user saves their own profile, mark is_demo_data=0 unless explicitly set
+        if "is_demo_data" not in updates:
+            updates["is_demo_data"] = 0
+        updates["updated_at"] = datetime.now().isoformat(timespec="seconds")
+
+        # Keep Housing & Rent and Utilities budgets synced if updated
+        set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+        values = list(updates.values())
+        with self._connect() as conn:
+            conn.execute(f"UPDATE profile SET {set_clause} WHERE id = 1", values)
+            if "candidate_rent" in updates:
+                conn.execute(
+                    "UPDATE budgets SET monthly_limit = ? WHERE category = 'Housing & Rent'",
+                    (float(updates["candidate_rent"]),),
+                )
+            if "utilities_monthly" in updates:
+                conn.execute(
+                    "UPDATE budgets SET monthly_limit = ? WHERE category = 'Utilities'",
+                    (float(updates["utilities_monthly"]),),
+                )
+        return self.get_profile()
+
+    # ------------------------------------------------------------------
+    # Debts
+    # ------------------------------------------------------------------
+    def list_debts(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM debts ORDER BY apr DESC, balance ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def add_debt(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO debts (name, category, balance, apr, min_payment, due_day, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(data.get("name", "Debt")).strip() or "Debt",
+                    str(data.get("category", "Credit Card")).strip() or "Credit Card",
+                    max(0.0, float(data.get("balance") or 0.0)),
+                    max(0.0, float(data.get("apr") or 0.0)),
+                    max(0.0, float(data.get("min_payment") or 0.0)),
+                    max(1, min(31, int(data.get("due_day") or 15))),
+                    now,
+                ),
+            )
+            conn.execute("UPDATE profile SET is_demo_data = 0 WHERE id = 1")
+            row = conn.execute("SELECT * FROM debts WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    def update_debt(self, debt_id: int, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        allowed = {"name", "category", "balance", "apr", "min_payment", "due_day"}
+        updates = {k: v for k, v in data.items() if k in allowed}
+        if not updates:
+            return None
+        set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+        values = list(updates.values()) + [debt_id]
+        with self._connect() as conn:
+            conn.execute(f"UPDATE debts SET {set_clause} WHERE id = ?", values)
+            row = conn.execute("SELECT * FROM debts WHERE id = ?", (debt_id,)).fetchone()
+            return dict(row) if row else None
+
+    def delete_debt(self, debt_id: int) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM debts WHERE id = ?", (debt_id,))
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Budgets
+    # ------------------------------------------------------------------
+    def list_budgets(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM budgets ORDER BY kind DESC, monthly_limit DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_budget(self, category: str, monthly_limit: float, kind: str = "discretionary") -> Dict[str, Any]:
+        cat = category.strip()
+        if not cat:
+            raise ValueError("Category name required")
+        limit_val = max(0.0, float(monthly_limit))
+        k = kind if kind in ("essential", "discretionary") else "discretionary"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO budgets (category, monthly_limit, kind)
+                VALUES (?, ?, ?)
+                ON CONFLICT(category) DO UPDATE SET monthly_limit = excluded.monthly_limit, kind = excluded.kind
+                """,
+                (cat, limit_val, k),
+            )
+            row = conn.execute("SELECT * FROM budgets WHERE category = ?", (cat,)).fetchone()
+            return dict(row)
+
+    def delete_budget(self, category: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM budgets WHERE LOWER(category) = LOWER(?)", (category.strip(),))
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Transactions
+    # ------------------------------------------------------------------
+    def list_transactions(self, limit: int = 500, category: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            if category and category != "All":
+                rows = conn.execute(
+                    "SELECT * FROM transactions WHERE category = ? ORDER BY date DESC, id DESC LIMIT ?",
+                    (category, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM transactions ORDER BY date DESC, id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def add_transaction(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        now = datetime.now().isoformat(timespec="seconds")
+        tx_date = str(data.get("date") or date.today().isoformat())[:10]
+        merchant = str(data.get("merchant") or "Purchase").strip() or "Purchase"
+        category = str(data.get("category") or "").strip()
+        if not category or category == "Auto":
+            category = infer_category(merchant + " " + str(data.get("notes") or ""))
+        amount = abs(float(data.get("amount") or 0.0))
+        tx_type = str(data.get("tx_type") or "expense").lower()
+        source = str(data.get("source") or "manual")
+        notes = str(data.get("notes") or "")
+
+        with self._connect() as conn:
+            # Ensure category exists in budgets table
+            conn.execute(
+                "INSERT OR IGNORE INTO budgets (category, monthly_limit, kind) VALUES (?, 100.0, 'discretionary')",
+                (category,),
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO transactions (date, merchant, category, amount, tx_type, source, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (tx_date, merchant, category, amount, tx_type, source, notes, now),
+            )
+            row = conn.execute("SELECT * FROM transactions WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    def update_transaction(self, tx_id: int, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        allowed = {"date", "merchant", "category", "amount", "tx_type", "notes"}
+        updates = {}
+        for k, v in (data or {}).items():
+            if k not in allowed or v is None:
+                continue
+            if k == "amount":
+                updates[k] = round(abs(float(v)), 2)
+            elif k == "date":
+                updates[k] = str(v).strip()[:10]
+            else:
+                updates[k] = str(v).strip()
+        if not updates:
+            return None
+        with self._connect() as conn:
+            sets = ", ".join(f"{k} = ?" for k in updates)
+            conn.execute(f"UPDATE transactions SET {sets} WHERE id = ?", (*updates.values(), int(tx_id)))
+            row = conn.execute("SELECT * FROM transactions WHERE id = ?", (int(tx_id),)).fetchone()
+            return dict(row) if row else None
+
+    def delete_transaction(self, tx_id: int) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Chat & Daily Summaries
+    # ------------------------------------------------------------------
+    def list_chat_messages(self, limit: int = 60) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM (SELECT * FROM chat_messages ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def add_chat_message(
+        self, role: str, content: str, model: str = "", artifacts_json: str = ""
+    ) -> Dict[str, Any]:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO chat_messages (role, content, model, created_at, artifacts_json) VALUES (?, ?, ?, ?, ?)",
+                (role, content, model, now, artifacts_json or ""),
+            )
+            row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    def clear_chat(self) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM chat_messages")
+            conn.execute(
+                "INSERT INTO cdc_events (table_name, op, record_id, payload_json) VALUES ('chat_messages', 'CLEAR', 'all', '{}')"
+            )
+
+    def list_daily_summaries(self, limit: int = 30) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM daily_summaries ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def has_summary_for_date(self, summary_date: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM daily_summaries WHERE summary_date = ? LIMIT 1", (summary_date,)
+            ).fetchone()
+            return row is not None
+
+    def add_daily_summary(
+        self, summary_date: str, content: str, model: str = "", pushed_to_phone: bool = False
+    ) -> Dict[str, Any]:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO daily_summaries (summary_date, content, model, pushed_to_phone, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (summary_date, content, model, 1 if pushed_to_phone else 0, now),
+            )
+            row = conn.execute("SELECT * FROM daily_summaries WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    # ------------------------------------------------------------------
+    # Settings & Notification Logs
+    # ------------------------------------------------------------------
+    def get_settings(self) -> Dict[str, str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            return {r["key"]: r["value"] for r in rows}
+
+    def update_settings(self, updates: Dict[str, Any]) -> Dict[str, str]:
+        allowed = {
+            "gemini_api_key",
+            "gemini_model",
+            "gemini_thinking_level",
+            "ntfy_enabled",
+            "ntfy_server",
+            "ntfy_topic",
+            "ntfy_alert_mode",
+            "daily_summary_enabled",
+            "daily_summary_time",
+            "webhook_token",
+            "plaid_env",
+            "plaid_client_id",
+            "plaid_secret",
+            "plaid_access_token",
+            "plaid_link_token",
+            "plaid_cursor",
+            "plaid_institution_name",
+            "plaid_poll_minutes",
+            "email_enabled",
+            "email_imap_host",
+            "email_imap_port",
+            "email_username",
+            "email_password",
+            "email_folder",
+            "email_poll_minutes",
+            "email_lookback_days",
+            "email_sender_filter",
+        }
+        with self._connect() as conn:
+            for k, v in updates.items():
+                if k in allowed and v is not None:
+                    # Don't overwrite secrets with masked placeholders
+                    if k in ("gemini_api_key", "email_password", "plaid_secret") and str(v).startswith("••••"):
+                        continue
+                    conn.execute(
+                        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (k, str(v).strip()),
+                    )
+        return self.get_settings()
+
+    def is_email_processed(self, uid_key: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM processed_emails WHERE uid_key = ? LIMIT 1", (uid_key,)
+            ).fetchone()
+            return row is not None
+
+    def mark_email_processed(
+        self, uid_key: str, subject: str, sender: str, kind: str, parsed_summary: str
+    ) -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO processed_emails (uid_key, subject, sender, kind, parsed_summary, processed_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (uid_key, subject, sender, kind, parsed_summary, now),
+            )
+
+    def list_processed_emails(self, limit: int = 20) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM processed_emails ORDER BY processed_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_cdc_events(self, since_seq: int = 0, limit: int = 100) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT seq, table_name, op, record_id, payload_json, created_at FROM cdc_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+                (max(0, int(since_seq)), limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def latest_cdc_seq(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM cdc_events").fetchone()
+            return int(row["m"]) if row else 0
+
+    def log_notification(
+        self, channel: str, title: str, message: str, priority: str, status: str, error: str = ""
+    ) -> Dict[str, Any]:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO notification_logs (channel, title, message, priority, status, error, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (channel, title, message, priority, status, error, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM notification_logs WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+            return dict(row)
+
+    def list_notification_logs(self, limit: int = 30) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM notification_logs ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_plaid_items(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, institution_name, item_type, access_token, cursor, last_synced, created_at "
+                "FROM plaid_items ORDER BY id ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_plaid_item(
+        self,
+        institution_name: str,
+        item_type: str,
+        access_token: str,
+        cursor: str = "",
+    ) -> Dict[str, Any]:
+        now = datetime.now().isoformat(timespec="seconds")
+        clean_token = (access_token or "").strip()
+        clean_type = (item_type or "bank").strip().lower()
+        if clean_type not in ("bank", "student_loans", "brokerage"):
+            clean_type = "bank"
+        clean_inst = (institution_name or "Connected Institution").strip()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO plaid_items (institution_name, item_type, access_token, cursor, last_synced, created_at)
+                VALUES (?, ?, ?, ?, '', ?)
+                ON CONFLICT(access_token) DO UPDATE SET
+                    institution_name = excluded.institution_name,
+                    item_type = excluded.item_type,
+                    cursor = CASE WHEN excluded.cursor != '' THEN excluded.cursor ELSE plaid_items.cursor END
+                """,
+                (clean_inst, clean_type, clean_token, cursor or "", now),
+            )
+            row = conn.execute(
+                "SELECT * FROM plaid_items WHERE access_token = ?", (clean_token,)
+            ).fetchone()
+            return dict(row)
+
+    def update_plaid_item_sync(self, item_id: int, cursor: str) -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE plaid_items SET cursor = ?, last_synced = ? WHERE id = ?",
+                (cursor or "", now, int(item_id)),
+            )
+
+    def delete_plaid_item(self, item_id: int) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM plaid_items WHERE id = ?", (int(item_id),))
+            return cur.rowcount > 0
+
+    def list_investments(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, account_name, institution_name, account_type, balance, cost_basis, holdings_count, updated_at "
+                "FROM investments ORDER BY balance DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_investment(
+        self,
+        account_name: str,
+        institution_name: str,
+        account_type: str,
+        balance: float,
+        cost_basis: float = 0.0,
+        holdings_count: int = 0,
+    ) -> Dict[str, Any]:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM investments WHERE LOWER(account_name) = LOWER(?) AND LOWER(institution_name) = LOWER(?)",
+                (account_name.strip(), institution_name.strip()),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE investments
+                    SET account_type = ?, balance = ?, cost_basis = ?, holdings_count = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (account_type, float(balance), float(cost_basis), int(holdings_count), now, existing["id"]),
+                )
+                row = conn.execute("SELECT * FROM investments WHERE id = ?", (existing["id"],)).fetchone()
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO investments (account_name, institution_name, account_type, balance, cost_basis, holdings_count, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (account_name.strip(), institution_name.strip(), account_type, float(balance), float(cost_basis), int(holdings_count), now),
+                )
+                row = conn.execute("SELECT * FROM investments WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    def update_investment(self, inv_id: int, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        allowed = {"account_name", "institution_name", "account_type", "balance", "cost_basis", "holdings_count"}
+        updates: Dict[str, Any] = {}
+        for k, v in (data or {}).items():
+            if k not in allowed or v is None:
+                continue
+            if k in ("balance", "cost_basis"):
+                updates[k] = float(v)
+            elif k == "holdings_count":
+                updates[k] = int(v)
+            else:
+                updates[k] = str(v).strip()
+        if not updates:
+            return None
+        updates["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            sets = ", ".join(f"{k} = ?" for k in updates)
+            conn.execute(f"UPDATE investments SET {sets} WHERE id = ?", (*updates.values(), int(inv_id)))
+            row = conn.execute("SELECT * FROM investments WHERE id = ?", (int(inv_id),)).fetchone()
+            return dict(row) if row else None
+
+    def delete_investment(self, inv_id: int) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM investments WHERE id = ?", (int(inv_id),))
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Pending Agent Actions (Require Explicit User Confirmation)
+    # ------------------------------------------------------------------
+    def create_pending_action(self, action: str, summary: str, payload_json: str) -> Dict[str, Any]:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO pending_actions (action, summary, payload_json, status, result_json, created_at, resolved_at)
+                VALUES (?, ?, ?, 'pending', '', ?, '')
+                """,
+                (action.strip().lower(), summary.strip(), payload_json, now),
+            )
+            row = conn.execute("SELECT * FROM pending_actions WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    def get_pending_action(self, action_id: int) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM pending_actions WHERE id = ?", (int(action_id),)).fetchone()
+            return dict(row) if row else None
+
+    def list_pending_actions(self, status: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM pending_actions WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM pending_actions ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def resolve_pending_action(self, action_id: int, status: str, result_json: str = "") -> Optional[Dict[str, Any]]:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE pending_actions SET status = ?, result_json = ?, resolved_at = ? WHERE id = ?",
+                (status, result_json, now, int(action_id)),
+            )
+            row = conn.execute("SELECT * FROM pending_actions WHERE id = ?", (int(action_id),)).fetchone()
+            return dict(row) if row else None
+
+    def export_all(self) -> Dict[str, Any]:
+        return {
+            "exported_at": datetime.now().isoformat(timespec="seconds"),
+            "profile": self.get_profile(),
+            "debts": self.list_debts(),
+            "investments": self.list_investments(),
+            "budgets": self.list_budgets(),
+            "transactions": self.list_transactions(limit=5000),
+            "daily_summaries": self.list_daily_summaries(limit=90),
+        }

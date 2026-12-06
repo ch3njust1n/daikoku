@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Subtle Frosted Inner Card Container -->
+    <path
+        android:fillColor="#1A38BDF8"
+        android:pathData="M34,28 L74,28 Q80,28 80,34 L80,74 Q80,80 74,80 L34,80 Q28,80 28,74 L28,34 Q28,28 34,28 Z"
+        android:strokeWidth="1.6"
+        android:strokeColor="#4D38BDF8" />
+
+    <!-- Rising Bar Columns (Cash-Flow / Savings Growth) -->
+    <path
+        android:fillColor="#4D10B981"
+        android:pathData="M36,64 L43,64 Q44,64 44,65 L44,72 Q44,73 43,73 L36,73 Q35,73 35,72 L35,65 Q35,64 36,64 Z" />
+    <path
+        android:fillColor="#8010B981"
+        android:pathData="M49.5,56 L56.5,56 Q57.5,56 57.5,57 L57.5,72 Q57.5,73 56.5,73 L49.5,73 Q48.5,73 48.5,72 L48.5,57 Q48.5,56 49.5,56 Z" />
+    <path
+        android:fillColor="#B338BDF8"
+        android:pathData="M63,47 L70,47 Q71,47 71,48 L71,72 Q71,73 70,73 L63,73 Q62,73 62,72 L62,48 Q62,47 63,47 Z" />
+
+    <!-- Pilot Arrow / Upward Trajectory Line (Emerald to Cyan) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M36,56 L49,45 L58,50 L72,35"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.6">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="36"
+                android:startY="56"
+                android:endX="72"
+                android:endY="35"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#10B981" />
+                <item android:offset="0.6" android:color="#34D399" />
+                <item android:offset="1.0" android:color="#38BDF8" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Crisp Pilot Arrowhead -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M62.5,35 L72,35 L72,44.5"
+        android:strokeColor="#7DD3FC"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.4" />
+
+    <!-- Bright Peak Accent Spark -->
+    <path
+        android:fillColor="#A7F3D0"
+        android:pathData="M72,35m-2.6,0a2.6,2.6 0,1 1,5.2 0a2.6,2.6 0,1 1,-5.2 0" />
+</vector>

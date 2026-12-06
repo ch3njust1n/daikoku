@@ -1,0 +1,9 @@
+{
+  "name": "Daikoku — Personal Finance & Debt Copilot",
+  "short_name": "Daikoku",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b111e",
+  "theme_color": "#10b981",
+  "description": "After-tax paycheck estimator, rent affordability simulator, debt avalanche optimizer, real-time spending regression, Gemini AI voice coach, and Android purchase alerts."
+}

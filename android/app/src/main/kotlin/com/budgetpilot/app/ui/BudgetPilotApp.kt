@@ -1,0 +1,280 @@
+package com.budgetpilot.app.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.TrendingUp
+import androidx.compose.material.icons.filled.Analytics
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.budgetpilot.app.ui.screens.CoachScreen
+import com.budgetpilot.app.ui.screens.ForecastScreen
+import com.budgetpilot.app.ui.screens.OverviewScreen
+import com.budgetpilot.app.ui.screens.SettingsScreen
+import com.budgetpilot.app.ui.screens.SpendingScreen
+import com.budgetpilot.app.ui.theme.BgCanvas
+import com.budgetpilot.app.ui.theme.BorderHairline
+import com.budgetpilot.app.ui.theme.BrandGreen
+import com.budgetpilot.app.ui.theme.BrandGreenSoft
+import com.budgetpilot.app.ui.theme.InkPrimary
+import com.budgetpilot.app.ui.theme.InkSecondary
+import com.budgetpilot.app.ui.theme.SurfaceTint
+import com.budgetpilot.app.ui.theme.SurfaceWhite
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BudgetPilotApp(
+    viewModel: BudgetPilotViewModel,
+    notifListenerGranted: Boolean,
+    postNotifGranted: Boolean,
+    isVoiceListening: Boolean = false,
+    voicePartialText: String = "",
+    speechState: String = "idle",
+    speakingText: String = "",
+    onStartVoiceInput: ((String) -> Unit) -> Unit,
+    onSpeak: (String) -> Unit,
+    onTogglePauseSpeech: () -> Unit = {},
+    onStopSpeech: () -> Unit,
+    onOpenNotificationAccess: () -> Unit,
+    onRequestPostNotifications: () -> Unit,
+    onOpenUrl: (String) -> Unit,
+) {
+    val snap by viewModel.snapshot.collectAsState()
+    val models by viewModel.models.collectAsState()
+    val cdcStatus by viewModel.cdcStatus.collectAsState()
+    val cdcStatusDetail by viewModel.cdcStatusDetail.collectAsState()
+    val isBusy by viewModel.busy.collectAsState()
+    val isRefreshing by viewModel.isRefreshing.collectAsState()
+    val message by viewModel.message.collectAsState()
+    val speechEvent by viewModel.lastAssistantSpeech.collectAsState()
+    val pendingActions by viewModel.pendingActions.collectAsState()
+    val remoteAgentTyping by viewModel.remoteAgentTyping.collectAsState()
+
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var showSettings by remember { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(message) {
+        if (!message.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(message!!)
+            viewModel.clearMessage()
+        }
+    }
+
+    LaunchedEffect(speechEvent) {
+        speechEvent?.let { (_, txt) -> onSpeak(txt) }
+    }
+
+    val navItems = listOf(
+        "Home" to Icons.Default.Dashboard,
+        "Spend" to Icons.Default.Analytics,
+        "Forecast" to Icons.AutoMirrored.Filled.TrendingUp,
+        "Agent" to Icons.AutoMirrored.Filled.Chat,
+    )
+
+    Scaffold(
+        containerColor = BgCanvas,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                title = {
+                    val title = if (showSettings) "Settings" else when (selectedTab) {
+                        0 -> "Daikoku"
+                        1 -> "Spend"
+                        2 -> "Forecast"
+                        else -> "Agent"
+                    }
+                    Text(title, color = InkPrimary)
+                },
+                navigationIcon = {
+                    if (showSettings) {
+                        IconButton(onClick = { showSettings = false }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = InkPrimary)
+                        }
+                    }
+                },
+                actions = {
+                    if (!showSettings) {
+                        IconButton(onClick = { showSettings = true }) {
+                            Icon(Icons.Default.Settings, contentDescription = "Settings", tint = InkSecondary)
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = BgCanvas),
+            )
+        },
+        bottomBar = {
+            if (!showSettings) {
+                Column {
+                    if (speechState != "idle") {
+                        Surface(
+                            color = SurfaceTint,
+                            border = BorderStroke(1.dp, BorderHairline),
+                            shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = if (speechState == "paused") "Audio paused" else "Speaking response…",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = BrandGreen,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(onClick = onTogglePauseSpeech, modifier = Modifier.size(34.dp)) {
+                                        Icon(
+                                            imageVector = if (speechState == "paused") Icons.Default.PlayArrow else Icons.Default.Pause,
+                                            contentDescription = if (speechState == "paused") "Resume audio" else "Pause audio",
+                                            tint = InkPrimary,
+                                        )
+                                    }
+                                    IconButton(onClick = onStopSpeech, modifier = Modifier.size(34.dp)) {
+                                        Icon(
+                                            imageVector = Icons.Default.Stop,
+                                            contentDescription = "Stop audio",
+                                            tint = InkSecondary,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    NavigationBar(containerColor = SurfaceWhite, tonalElevation = 0.dp) {
+                        navItems.forEachIndexed { idx, (label, icon) ->
+                            NavigationBarItem(
+                                selected = selectedTab == idx,
+                                onClick = { selectedTab = idx },
+                                icon = { Icon(icon, contentDescription = label) },
+                                label = { Text(label) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = BrandGreen,
+                                    selectedTextColor = BrandGreen,
+                                    indicatorColor = BrandGreenSoft,
+                                    unselectedIconColor = InkSecondary,
+                                    unselectedTextColor = InkSecondary,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        },
+    ) { padding ->
+        val current = snap
+        PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = { viewModel.pullToSyncWithServer() },
+            modifier = Modifier.fillMaxSize().padding(padding),
+        ) {
+            if (current == null) {
+                CircularProgressIndicator(modifier = Modifier.align(Alignment.Center), color = BrandGreen)
+            } else if (showSettings) {
+                SettingsScreen(
+                    snap = current,
+                    models = models,
+                    cdcStatus = cdcStatus,
+                    cdcStatusDetail = cdcStatusDetail,
+                    isBusy = isBusy,
+                    notifListenerGranted = notifListenerGranted,
+                    postNotifGranted = postNotifGranted,
+                    onSaveSettings = { viewModel.saveSettings(it) },
+                    onFetchLiveModels = { viewModel.fetchLiveModels(it) },
+                    onStartPlaidLink = { s, itemType -> viewModel.startPlaidHostedLink(s, itemType, onOpenUrl) },
+                    onCompletePlaidLink = { s, itemType -> viewModel.completePlaidLinkAndSync(s, itemType) },
+                    onConnectPlaidSandbox = { s -> viewModel.connectPlaidSandbox(s) },
+                    onSyncPlaidNow = { s -> viewModel.syncPlaidNow(s) },
+                    onDeletePlaidItem = { id -> viewModel.deletePlaidItem(id) },
+                    onOpenNotificationAccess = onOpenNotificationAccess,
+                    onRequestPostNotifications = onRequestPostNotifications,
+                    onSendTestLocalNotif = { viewModel.sendTestLocalNotification() },
+                    onSimulateCardAlert = { t, b -> viewModel.simulateCardAlert(t, b) },
+                    onSyncImapNow = { viewModel.syncImapEmailsNow() },
+                    onClearChat = { viewModel.clearChat() },
+                    onClearAllData = { viewModel.clearAllData() },
+                )
+            } else {
+                when (selectedTab) {
+                    0 -> OverviewScreen(
+                        snap = current,
+                        isBusy = isBusy,
+                        onGenerateSummary = { viewModel.generateDailySummary(pushNotification = false) },
+                        onSpeakText = onSpeak,
+                        onOpenSettings = { showSettings = true },
+                        onJumpToTab = { selectedTab = it },
+                    )
+                    1 -> SpendingScreen(
+                        snap = current,
+                        onSaveBudgetCap = { cat, lim, kind -> viewModel.updateBudgetCap(cat, lim, kind) },
+                        onUpdateTx = { id, m, c -> viewModel.updateTransaction(id, m, c) },
+                        onDeleteTx = { viewModel.deleteTransaction(it) },
+                    )
+                    2 -> ForecastScreen(
+                        snap = current,
+                        onSavePlan = { extra, rent, util, strat -> viewModel.savePayoffPlan(extra, rent, util, strat) },
+                        onAddDebt = { n, c, b, a, m -> viewModel.addDebt(n, c, b, a, m) },
+                        onDeleteDebt = { viewModel.deleteDebt(it) },
+                    )
+                    else -> CoachScreen(
+                        messages = current.chatMessages,
+                        pendingActions = pendingActions,
+                        isBusy = isBusy || remoteAgentTyping,
+                        isVoiceListening = isVoiceListening,
+                        voicePartialText = voicePartialText,
+                        speechState = speechState,
+                        speakingText = speakingText,
+                        onSendChat = { msg, speak -> viewModel.sendChat(msg, speak) },
+                        onExecuteWidgetAction = { actionJson -> viewModel.executeWidgetAction(actionJson) },
+                        onConfirmAction = { id -> viewModel.confirmPendingAction(id) },
+                        onCancelAction = { id -> viewModel.cancelPendingAction(id) },
+                        onStartVoiceInput = onStartVoiceInput,
+                        onSpeak = onSpeak,
+                    )
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,986 @@
+package com.budgetpilot.app.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.budgetpilot.app.ai.CoachActionEngine
+import com.budgetpilot.app.ai.GeminiClient
+import com.budgetpilot.app.data.AppSettings
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import com.budgetpilot.app.data.BudgetPilotDbHelper
+import com.budgetpilot.app.data.DashboardSnapshot
+import com.budgetpilot.app.data.DebtAccount
+import com.budgetpilot.app.data.PlaidClient
+import com.budgetpilot.app.data.RentAffordabilityResult
+import com.budgetpilot.app.data.TransactionItem
+import com.budgetpilot.app.data.UserProfile
+import com.budgetpilot.app.engine.FinanceEngine
+import com.budgetpilot.app.notifications.CardAlertParser
+import com.budgetpilot.app.notifications.CdcSyncService
+import com.budgetpilot.app.notifications.ImapEmailScraper
+import com.budgetpilot.app.notifications.LocalAlertNotifier
+import com.budgetpilot.app.notifications.ParsedCardAlert
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.time.LocalDate
+
+data class PendingAgentAction(
+    val id: Long,
+    val action: String,
+    val summary: String,
+    val payloadJson: String,
+    val status: String,
+)
+
+class BudgetPilotViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val db = BudgetPilotDbHelper.getInstance(application)
+
+    private val _snapshot = MutableStateFlow<DashboardSnapshot?>(null)
+    val snapshot: StateFlow<DashboardSnapshot?> = _snapshot.asStateFlow()
+
+    private val _rentPreview = MutableStateFlow<RentAffordabilityResult?>(null)
+    val rentPreview: StateFlow<RentAffordabilityResult?> = _rentPreview.asStateFlow()
+
+    private val _models = MutableStateFlow(GeminiClient.defaultModels)
+    val models: StateFlow<List<Pair<String, String>>> = _models.asStateFlow()
+
+    private val _busy = MutableStateFlow(false)
+    val busy: StateFlow<Boolean> = _busy.asStateFlow()
+
+    private val _isRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
+    private val _message = MutableStateFlow<String?>(null)
+    val message: StateFlow<String?> = _message.asStateFlow()
+
+    private val _lastAssistantSpeech = MutableStateFlow<Pair<Long, String>?>(null)
+    val lastAssistantSpeech: StateFlow<Pair<Long, String>?> = _lastAssistantSpeech.asStateFlow()
+
+    private val _pendingActions = MutableStateFlow<List<PendingAgentAction>>(emptyList())
+    val pendingActions: StateFlow<List<PendingAgentAction>> = _pendingActions.asStateFlow()
+
+    val cdcStatus: StateFlow<String> = CdcSyncService.status
+    val cdcStatusDetail: StateFlow<String> = CdcSyncService.statusDetail
+    val remoteAgentTyping: StateFlow<Boolean> = CdcSyncService.remoteAgentTyping
+
+    init {
+        refresh()
+        syncChatFromServerQuietly()
+        viewModelScope.launch {
+            CdcSyncService.lastEventTick.collect { seq ->
+                if (seq > 0L) {
+                    refresh()
+                    syncChatFromServerQuietly()
+                }
+            }
+        }
+    }
+
+    private fun parsePendingActions(arr: JSONArray?): List<PendingAgentAction> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<PendingAgentAction>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optLong("id", 0L)
+            if (id <= 0L) continue
+            out += PendingAgentAction(
+                id = id,
+                action = o.optString("action", ""),
+                summary = o.optString("summary", ""),
+                payloadJson = o.optString("payload_json", "{}"),
+                status = o.optString("status", "pending"),
+            )
+        }
+        return out
+    }
+
+    private fun syncChatFromServerQuietly() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val baseUrl = db.getSettings().cdcServerUrl.trim().trimEnd('/')
+            if (baseUrl.isBlank()) return@launch
+            runCatching {
+                val conn = (URL("$baseUrl/api/chat").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 5_000
+                    readTimeout = 8_000
+                }
+                try {
+                    if (conn.responseCode == 200) {
+                        val obj = JSONObject(conn.inputStream.bufferedReader().readText())
+                        if (obj.has("agent_typing")) {
+                            CdcSyncService.setRemoteAgentTyping(obj.optBoolean("agent_typing", false))
+                        }
+                        val arr = obj.optJSONArray("messages")
+                        if (arr != null && db.syncChatMessagesFromServer(arr) > 0) {
+                            _snapshot.value = db.buildSnapshot()
+                        }
+                        _pendingActions.value = parsePendingActions(obj.optJSONArray("pending_actions"))
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }
+        }
+    }
+
+    fun confirmPendingAction(actionId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val baseUrl = db.getSettings().cdcServerUrl.trim().trimEnd('/')
+            if (baseUrl.isBlank()) return@launch
+            _busy.value = true
+            try {
+                val conn = (URL("$baseUrl/api/agent/actions/$actionId/confirm").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 8_000
+                    readTimeout = 15_000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                try {
+                    conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+                    val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+                    val resp = JSONObject(stream?.bufferedReader()?.readText() ?: "{}")
+                    if (resp.has("pending_actions")) {
+                        _pendingActions.value = parsePendingActions(resp.optJSONArray("pending_actions"))
+                    }
+                    if (resp.optBoolean("ok", false)) {
+                        _message.value = "Change confirmed & applied!"
+                        pullToSyncWithServer()
+                    } else {
+                        _message.value = resp.optString("error", "Could not apply change")
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (e: Exception) {
+                _message.value = "Confirm failed: ${e.message}"
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun cancelPendingAction(actionId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val baseUrl = db.getSettings().cdcServerUrl.trim().trimEnd('/')
+            if (baseUrl.isBlank()) return@launch
+            try {
+                val conn = (URL("$baseUrl/api/agent/actions/$actionId/cancel").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 8_000
+                    readTimeout = 10_000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                try {
+                    conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+                    if (conn.responseCode in 200..299) {
+                        val resp = JSONObject(conn.inputStream.bufferedReader().readText())
+                        if (resp.has("pending_actions")) {
+                            _pendingActions.value = parsePendingActions(resp.optJSONArray("pending_actions"))
+                        }
+                        _message.value = "Proposed change cancelled."
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun clearMessage() {
+        _message.value = null
+    }
+
+    fun refresh() {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.pruneLightweightCache(35)
+            val snap = db.buildSnapshot()
+            _snapshot.value = snap
+            _rentPreview.value = snap.rent
+            com.budgetpilot.app.widget.DailySpendWidgetProvider.updateAll(getApplication())
+        }
+    }
+
+    fun pullToSyncWithServer() {
+        if (_isRefreshing.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isRefreshing.value = true
+            try {
+                val s = db.getSettings()
+                val baseUrl = s.cdcServerUrl.trim().trimEnd('/')
+                val token = s.cdcToken.trim()
+
+                if (baseUrl.isNotBlank()) {
+                    val profile = db.getProfile()
+                    val budgets = db.listBudgets()
+                    val debts = db.listDebts()
+                    val txs = db.listTransactions(500)
+
+                    val payload = JSONObject().apply {
+                        put("sync_plaid", true)
+                        put(
+                            "profile",
+                            JSONObject().apply {
+                                put("pay_type", profile.payType)
+                                put("gross_annual", profile.grossAnnual)
+                                put("hourly_rate", profile.hourlyRate)
+                                put("hours_per_week", profile.hoursPerWeek)
+                                put("pay_frequency", profile.payFrequency)
+                                put("filing_status", profile.filingStatus)
+                                put("state", profile.state)
+                                put("local_tax_pct", profile.localTaxPct)
+                                put("retirement_401k_pct", profile.retirement401kPct)
+                                put("health_insurance_per_paycheck", profile.healthPerPaycheck)
+                                put("hsa_per_paycheck", profile.hsaPerPaycheck)
+                                put("posttax_per_paycheck", profile.posttaxPerPaycheck)
+                                put("target_city", profile.targetCity)
+                                put("candidate_rent", profile.candidateRent)
+                                put("utilities_monthly", profile.utilitiesMonthly)
+                                put("non_rent_essentials", profile.nonRentEssentials)
+                                put("extra_debt_payment", profile.extraDebtPayment)
+                                put("debt_strategy", profile.debtStrategy)
+                            },
+                        )
+                        put(
+                            "budgets",
+                            JSONArray().apply {
+                                budgets.forEach { b ->
+                                    put(
+                                        JSONObject().apply {
+                                            put("category", b.category)
+                                            put("monthly_limit", b.monthlyLimit)
+                                            put("kind", b.kind)
+                                        }
+                                    )
+                                }
+                            },
+                        )
+                        put(
+                            "debts",
+                            JSONArray().apply {
+                                debts.forEach { d ->
+                                    put(
+                                        JSONObject().apply {
+                                            put("name", d.name)
+                                            put("category", d.category)
+                                            put("balance", d.balance)
+                                            put("apr", d.apr)
+                                            put("min_payment", d.minPayment)
+                                            put("due_day", d.dueDay)
+                                        }
+                                    )
+                                }
+                            },
+                        )
+                        put(
+                            "transactions",
+                            JSONArray().apply {
+                                txs.forEach { t ->
+                                    put(
+                                        JSONObject().apply {
+                                            put("date", t.date)
+                                            put("merchant", t.merchant)
+                                            put("category", t.category)
+                                            put("amount", t.amount)
+                                            put("tx_type", t.txType)
+                                            put("source", t.source)
+                                            put("notes", t.notes)
+                                        }
+                                    )
+                                }
+                            },
+                        )
+                        val plaidItems = db.listPlaidItems()
+                        if (plaidItems.isNotEmpty()) {
+                            put(
+                                "plaid_items",
+                                JSONArray().apply {
+                                    plaidItems.forEach { item ->
+                                        put(
+                                            JSONObject().apply {
+                                                put("institution_name", item.institutionName)
+                                                put("item_type", item.itemType)
+                                                put("access_token", item.accessToken)
+                                                put("cursor", item.cursor)
+                                            }
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                        val investments = db.listInvestments()
+                        if (investments.isNotEmpty()) {
+                            put(
+                                "investments",
+                                JSONArray().apply {
+                                    investments.forEach { inv ->
+                                        put(
+                                            JSONObject().apply {
+                                                put("account_name", inv.accountName)
+                                                put("institution_name", inv.institutionName)
+                                                put("account_type", inv.accountType)
+                                                put("balance", inv.balance)
+                                                put("cost_basis", inv.costBasis)
+                                                put("holdings_count", inv.holdingsCount)
+                                            }
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                        val chatMsgs = db.listChatMessages(80)
+                        if (chatMsgs.isNotEmpty()) {
+                            put(
+                                "chat_messages",
+                                JSONArray().apply {
+                                    chatMsgs.forEach { m ->
+                                        put(
+                                            JSONObject().apply {
+                                                put("role", m.role)
+                                                put("content", m.content)
+                                                put("model", m.model)
+                                                put("created_at", m.createdAt)
+                                            }
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                        if (s.plaidAccessToken.isNotBlank() || plaidItems.isNotEmpty()) {
+                            put(
+                                "plaid",
+                                JSONObject().apply {
+                                    put("plaid_env", s.plaidEnv)
+                                    put("plaid_client_id", s.plaidClientId)
+                                    put("plaid_secret", s.plaidSecret)
+                                    put("plaid_access_token", s.plaidAccessToken)
+                                    put("plaid_institution_name", s.plaidInstitutionName)
+                                    put("plaid_cursor", s.plaidCursor)
+                                },
+                            )
+                        }
+                    }
+
+                    val encodedToken = URLEncoder.encode(token, "UTF-8")
+                    val conn = (URL("$baseUrl/api/sync/full?token=$encodedToken").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 8_000
+                        readTimeout = 25_000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    }
+                    try {
+                        conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                        val code = conn.responseCode
+                        val bodyText = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                            ?.bufferedReader()?.readText().orEmpty()
+
+                        if (code == 200) {
+                            val resp = JSONObject(bodyText)
+                            val addedLocal = db.applyServerFullSync(
+                                profileJson = resp.optJSONObject("profile"),
+                                budgetsArr = resp.optJSONArray("budgets"),
+                                debtsArr = resp.optJSONArray("debts"),
+                                txArr = resp.optJSONArray("transactions"),
+                                latestCdcSeq = resp.optLong("latest_cdc_seq", 0L),
+                                investmentsArr = resp.optJSONArray("investments"),
+                                chatArr = resp.optJSONArray("chat_messages"),
+                            )
+                            val summary = resp.optJSONObject("summary")
+                            val backedUp = summary?.optInt("backed_up_tx", 0) ?: 0
+                            val plaidNew = summary?.optInt("plaid_added", 0) ?: 0
+                            val snap = db.buildSnapshot()
+                            _snapshot.value = snap
+                            _rentPreview.value = snap.rent
+                            com.budgetpilot.app.widget.DailySpendWidgetProvider.updateAll(getApplication())
+
+                            val parts = mutableListOf<String>()
+                            if (backedUp > 0) parts += "backed up $backedUp"
+                            if (plaidNew > 0 || addedLocal > 0) parts += "+${maxOf(plaidNew, addedLocal)} new"
+                            _message.value = if (parts.isEmpty()) {
+                                "Synced & backed up with server"
+                            } else {
+                                "Server synced (${parts.joinToString(", ")})"
+                            }
+                            return@launch
+                        } else if (code == 401) {
+                            val snap = db.buildSnapshot()
+                            _snapshot.value = snap
+                            _rentPreview.value = snap.rent
+                            _message.value = "Server auth error — paste Webhook Token in Settings"
+                            return@launch
+                        }
+                    } catch (_: Exception) {
+                        // Fall through to local refresh below
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+
+                // Fallback: refresh local Plaid (if linked) + rebuild snapshot
+                if (s.plaidAccessToken.isNotBlank() && s.plaidClientId.isNotBlank() && s.plaidSecret.isNotBlank()) {
+                    val res = PlaidClient.syncBankData(db, s)
+                    if (res.newCursor.isNotBlank() && res.newCursor != s.plaidCursor) {
+                        db.saveSettings(s.copy(plaidCursor = res.newCursor))
+                    }
+                }
+                db.pruneLightweightCache(35)
+                val snap = db.buildSnapshot()
+                _snapshot.value = snap
+                _rentPreview.value = snap.rent
+                com.budgetpilot.app.widget.DailySpendWidgetProvider.updateAll(getApplication())
+                _message.value = if (baseUrl.isNotBlank()) {
+                    "Server unreachable — refreshed local data"
+                } else {
+                    "Refreshed local data"
+                }
+            } finally {
+                _isRefreshing.value = false
+            }
+        }
+    }
+
+    fun logPurchase(merchant: String, amount: Double, category: String = "Auto") {
+        if (merchant.isBlank() || amount <= 0.0) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val tx = db.addTransaction(
+                TransactionItem(
+                    date = LocalDate.now().toString(),
+                    merchant = merchant.trim(),
+                    category = category,
+                    amount = amount,
+                    source = "manual",
+                )
+            )
+            val snap = db.buildSnapshot()
+            LocalAlertNotifier.notifyForPurchase(getApplication(), db, tx, snap.analytics)
+            val updated = db.buildSnapshot()
+            _snapshot.value = updated
+            _rentPreview.value = updated.rent
+            com.budgetpilot.app.widget.DailySpendWidgetProvider.updateAll(getApplication())
+            _message.value = "Logged $${"%.2f".format(tx.amount)} (${tx.category}) & updated regression!"
+        }
+    }
+
+    fun deleteTransaction(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.deleteTransaction(id)
+            refresh()
+            _message.value = "Transaction removed."
+        }
+    }
+
+    fun updateTransaction(id: Long, merchant: String, category: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.updateTransaction(id, merchant, category)
+            refresh()
+            _message.value = "Transaction updated."
+        }
+    }
+
+    fun saveProfile(profile: UserProfile) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.saveProfile(profile.copy(isDemoData = false))
+            val snap = db.buildSnapshot()
+            _snapshot.value = snap
+            _rentPreview.value = snap.rent
+            _message.value = "Paycheck & rent profile saved!"
+        }
+    }
+
+    fun previewRent(candidateRent: Double, utilities: Double) {
+        val snap = _snapshot.value ?: return
+        val discBudget = snap.budgets.filter { it.kind == "discretionary" }.sumOf { it.monthlyLimit }.takeIf { it > 0 } ?: 450.0
+        _rentPreview.value = FinanceEngine.calculateRentAffordability(
+            paycheck = snap.paycheck,
+            debts = snap.debts,
+            candidateRent = candidateRent,
+            utilitiesMonthly = utilities,
+            nonRentEssentials = snap.profile.nonRentEssentials,
+            discretionaryBudget = discBudget,
+        )
+    }
+
+    fun saveExtraDebtPayment(extra: Double) {
+        val snap = _snapshot.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.saveProfile(snap.profile.copy(extraDebtPayment = extra))
+            refresh()
+        }
+    }
+
+    fun savePayoffPlan(extraMonthly: Double, rent: Double, utilities: Double, strategy: String) {
+        val snap = _snapshot.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.saveProfile(
+                snap.profile.copy(
+                    extraDebtPayment = extraMonthly,
+                    candidateRent = rent,
+                    utilitiesMonthly = utilities,
+                    debtStrategy = strategy,
+                )
+            )
+            val s = db.getSettings()
+            val baseUrl = s.cdcServerUrl.trim().trimEnd('/')
+            if (baseUrl.isNotBlank()) {
+                runCatching {
+                    val conn = (URL("$baseUrl/api/payoff-plan").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 6_000
+                        readTimeout = 10_000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    }
+                    val body = JSONObject().apply {
+                        put("strategy", strategy)
+                        put("use_budget_model", true)
+                        put("extra_monthly", extraMonthly)
+                        put("est_rent", rent)
+                        put("est_utilities", utilities)
+                    }.toString()
+                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    conn.responseCode
+                    conn.disconnect()
+                }
+            }
+            val updated = db.buildSnapshot()
+            _snapshot.value = updated
+            _rentPreview.value = updated.rent
+            _message.value = "Payoff plan saved ($strategy • +$${extraMonthly.toInt()}/mo)!"
+        }
+    }
+
+    fun addDebt(name: String, category: String, balance: Double, apr: Double, minPayment: Double) {
+        if (name.isBlank() || balance <= 0.0) return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.addDebt(DebtAccount(0, name.trim(), category, balance, apr, minPayment))
+            refresh()
+            _message.value = "Added $name to Debt Avalanche plan."
+        }
+    }
+
+    fun deleteDebt(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.deleteDebt(id)
+            refresh()
+            _message.value = "Debt removed."
+        }
+    }
+
+    fun updateBudgetCap(category: String, newLimit: Double, kind: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.upsertBudget(category, newLimit, kind)
+            refresh()
+            _message.value = "Updated $category budget to $${newLimit.toInt()}/mo."
+        }
+    }
+
+    fun addGoal(name: String, targetAmount: Double, savedAmount: Double, targetDate: String) {
+        if (name.isBlank() || targetAmount <= 0.0) return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.addGoal(name, targetAmount, savedAmount, targetDate)
+            refresh()
+            _message.value = "Goal '$name' added — daily spending limit updated!"
+        }
+    }
+
+    fun contributeToGoal(id: Long, currentSaved: Double, delta: Double) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.updateGoalSaved(id, currentSaved + delta)
+            refresh()
+            _message.value = "Updated goal progress!"
+        }
+    }
+
+    fun deleteGoal(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.deleteGoal(id)
+            refresh()
+            _message.value = "Goal removed."
+        }
+    }
+
+    fun executeWidgetAction(actionJson: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                CoachActionEngine.executeAction(db, JSONObject(actionJson))
+            }.getOrNull()
+            refresh()
+            _message.value = result ?: "Action could not be applied."
+        }
+    }
+
+    fun sendChat(prompt: String, autoSpeak: Boolean) {
+        val clean = prompt.trim()
+        if (clean.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _busy.value = true
+            try {
+                val history = db.listChatMessages(20)
+                db.addChatMessage("user", clean)
+                _snapshot.value = db.buildSnapshot()
+
+                val settings = db.getSettings()
+                val baseUrl = settings.cdcServerUrl.trim().trimEnd('/')
+
+                // 1. Prefer routing through Mac Server's full tool-calling Gemini 4 Agent (SQL + Python + Forecast + Sync!)
+                var handledByServer = false
+                if (baseUrl.isNotBlank()) {
+                    try {
+                        val conn = (URL("$baseUrl/api/chat").openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"
+                            connectTimeout = 8_000
+                            readTimeout = 90_000
+                            doOutput = true
+                            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                        }
+                        try {
+                            val reqJson = JSONObject().put("message", clean).toString()
+                            conn.outputStream.use { it.write(reqJson.toByteArray(Charsets.UTF_8)) }
+                            if (conn.responseCode == 200) {
+                                val respText = conn.inputStream.bufferedReader().readText()
+                                val resp = JSONObject(respText)
+                                val replyObj = resp.optJSONObject("reply")
+                                val replyText = replyObj?.optString("content").orEmpty().trim()
+                                val modelUsed = replyObj?.optString("model").orEmpty().ifBlank { "server-agent" }
+                                if (resp.has("pending_actions")) {
+                                    _pendingActions.value = parsePendingActions(resp.optJSONArray("pending_actions"))
+                                }
+                                if (replyText.isNotBlank()) {
+                                    if (!db.hasChatMessage("assistant", replyText)) {
+                                        db.addChatMessage(
+                                            role = "assistant",
+                                            content = replyText,
+                                            model = modelUsed,
+                                        )
+                                    }
+                                    val updated = db.buildSnapshot()
+                                    _snapshot.value = updated
+                                    _rentPreview.value = updated.rent
+                                    if (autoSpeak) {
+                                        _lastAssistantSpeech.value = System.currentTimeMillis() to replyText
+                                    }
+                                    handledByServer = true
+                                }
+                            }
+                        } finally {
+                            conn.disconnect()
+                        }
+                    } catch (_: Exception) {
+                        // Fall back to on-device Gemini client below
+                    }
+                }
+
+                if (!handledByServer) {
+                    val snap = db.buildSnapshot()
+                    val (rawReply, modelUsed) = GeminiClient.chat(clean, history, snap, settings)
+                    val parsed = CoachActionEngine.parseModelResponse(rawReply)
+                    val applied = CoachActionEngine.executeRawActions(db, parsed.rawActions)
+                    val finalProse = parsed.cleanText.ifBlank {
+                        if (applied.isNotEmpty()) "Done! ${applied.joinToString(" • ")}" else rawReply
+                    }
+                    db.addChatMessage(
+                        role = "assistant",
+                        content = finalProse,
+                        model = modelUsed,
+                        widgetJson = parsed.widgetJson,
+                        actionsApplied = applied.joinToString(" • "),
+                    )
+                    val updated = db.buildSnapshot()
+                    _snapshot.value = updated
+                    _rentPreview.value = updated.rent
+                    if (applied.isNotEmpty()) {
+                        _message.value = "Applied: ${applied.joinToString(" • ")}"
+                    }
+                    if (autoSpeak) {
+                        _lastAssistantSpeech.value = System.currentTimeMillis() to finalProse
+                    }
+                }
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun clearChat() {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.clearChat()
+            val baseUrl = db.getSettings().cdcServerUrl.trim().trimEnd('/')
+            if (baseUrl.isNotBlank()) {
+                runCatching {
+                    val conn = (URL("$baseUrl/api/chat").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "DELETE"
+                        connectTimeout = 5_000
+                        readTimeout = 8_000
+                    }
+                    try { conn.responseCode } finally { conn.disconnect() }
+                }
+            }
+            refresh()
+        }
+    }
+
+    fun generateDailySummary(pushNotification: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _busy.value = true
+            try {
+                val snap = db.buildSnapshot()
+                val settings = db.getSettings()
+                val (content, modelUsed) = GeminiClient.generateDailySummary(snap, settings)
+                val today = LocalDate.now().toString()
+                db.addDailySummary(today, content, modelUsed)
+                if (pushNotification) {
+                    LocalAlertNotifier.sendNotification(
+                        getApplication(),
+                        LocalAlertNotifier.CHANNEL_SUMMARIES,
+                        "Daikoku Daily Briefing ($today)",
+                        content,
+                        urgent = false,
+                    )
+                }
+                _snapshot.value = db.buildSnapshot()
+                _message.value = "Daily briefing generated ($modelUsed)!"
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun saveSettings(settings: AppSettings) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.saveSettings(settings)
+            if (settings.cdcEnabled && settings.cdcServerUrl.isNotBlank()) {
+                CdcSyncService.start(getApplication())
+            } else {
+                CdcSyncService.stop(getApplication())
+            }
+            refresh()
+            _message.value = "Settings saved."
+        }
+    }
+
+    fun fetchLiveModels(apiKey: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _busy.value = true
+            try {
+                val res = GeminiClient.fetchLiveModels(apiKey)
+                res.onSuccess { list ->
+                    if (list.isNotEmpty()) {
+                        _models.value = list
+                        _message.value = "Loaded ${list.size} live Gemini models!"
+                    } else {
+                        _message.value = "No live models returned."
+                    }
+                }.onFailure { err ->
+                    _message.value = err.message ?: "Failed to load models."
+                }
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun simulateCardAlert(sampleTitle: String, sampleBody: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val parsed = CardAlertParser.parse(sampleTitle, sampleBody, sourceLabel = "simulated_swipe")
+            if (parsed == null) {
+                _message.value = "Could not detect a card purchase or balance alert in that sample text."
+                return@launch
+            }
+            when (parsed) {
+                is ParsedCardAlert.Purchase -> {
+                    val tx = db.addTransaction(
+                        TransactionItem(
+                            date = parsed.date,
+                            merchant = parsed.merchant,
+                            category = parsed.category,
+                            amount = parsed.amount,
+                            source = "notification",
+                            notes = parsed.notes,
+                        )
+                    )
+                    val snap = db.buildSnapshot()
+                    LocalAlertNotifier.notifyForPurchase(getApplication(), db, tx, snap.analytics)
+                    _snapshot.value = db.buildSnapshot()
+                    _message.value = "Captured $${"%.2f".format(tx.amount)} at ${tx.merchant} (${tx.category}) & fired native Android alert!"
+                }
+                is ParsedCardAlert.BalanceUpdate -> {
+                    db.logAlert(
+                        "Daily Balance Alert (No Double-Count)",
+                        "Parsed balance $${"%.2f".format(parsed.balance)} (card ${parsed.cardLast4.ifBlank { "N/A" }}). Not logged as spending.",
+                        "default",
+                        "simulated_swipe",
+                    )
+                    refresh()
+                    _message.value = "Detected balance alert $${"%.2f".format(parsed.balance)} — safely NOT counted as spending!"
+                }
+            }
+        }
+    }
+
+    fun syncImapEmailsNow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _busy.value = true
+            try {
+                val res = ImapEmailScraper.syncNow(getApplication(), db)
+                _snapshot.value = db.buildSnapshot()
+                _message.value = res.message
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun sendTestLocalNotification() {
+        val ok = LocalAlertNotifier.sendNotification(
+            getApplication(),
+            LocalAlertNotifier.CHANNEL_PURCHASES,
+            "Daikoku Native Alert Ready",
+            "Zero ntfy or external apps needed — real-time Chase purchase & daily summaries arrive directly from your own app!",
+            urgent = true,
+        )
+        _message.value = if (ok) "Sent native Android notification!" else "Grant Notification Permission first so Android displays alerts."
+    }
+
+    private var pendingPlaidItemType: String = "bank"
+
+    fun startPlaidHostedLink(settings: AppSettings, itemType: String = "bank", onOpenUrl: (String) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _busy.value = true
+            try {
+                pendingPlaidItemType = itemType
+                db.saveSettings(settings)
+                val res = PlaidClient.createHostedLink(settings.plaidClientId, settings.plaidSecret, settings.plaidEnv, itemType)
+                res.onSuccess { session ->
+                    db.saveSettings(settings.copy(plaidLinkToken = session.linkToken))
+                    _snapshot.value = db.buildSnapshot()
+                    val label = when (itemType) {
+                        "brokerage" -> "brokerage"
+                        "student_loans" -> "student loans"
+                        else -> "bank"
+                    }
+                    _message.value = "Finish linking your $label in browser, then tap Complete & Sync."
+                    viewModelScope.launch(Dispatchers.Main) {
+                        onOpenUrl(session.hostedLinkUrl)
+                    }
+                }.onFailure { err ->
+                    _message.value = err.message ?: "Plaid Link creation failed."
+                }
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun completePlaidLinkAndSync(settings: AppSettings, itemType: String = pendingPlaidItemType) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _busy.value = true
+            try {
+                val saved = db.getSettings().copy(
+                    plaidEnv = settings.plaidEnv,
+                    plaidClientId = settings.plaidClientId,
+                    plaidSecret = settings.plaidSecret,
+                )
+                db.saveSettings(saved)
+                val exRes = PlaidClient.completeHostedLink(saved.plaidClientId, saved.plaidSecret, saved.plaidEnv, saved.plaidLinkToken)
+                exRes.onSuccess { ex ->
+                    db.upsertPlaidItem(
+                        institutionName = ex.institutionName,
+                        itemType = itemType,
+                        accessToken = ex.accessToken,
+                    )
+                    // Keep legacy settings populated with the first bank token if empty
+                    val linked = if (saved.plaidAccessToken.isBlank()) {
+                        saved.copy(plaidAccessToken = ex.accessToken, plaidInstitutionName = ex.institutionName)
+                    } else {
+                        saved
+                    }
+                    db.saveSettings(linked)
+                    val sync = PlaidClient.syncAllItems(db, linked)
+                    if (sync.newCursor.isNotBlank() && sync.newCursor != linked.plaidCursor) {
+                        db.saveSettings(linked.copy(plaidCursor = sync.newCursor))
+                    }
+                    _snapshot.value = db.buildSnapshot()
+                    _message.value = "${ex.institutionName} added! ${sync.message}"
+                }.onFailure { err ->
+                    _message.value = err.message ?: "Could not complete Plaid Link."
+                }
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun deletePlaidItem(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.deletePlaidItem(id)
+            _snapshot.value = db.buildSnapshot()
+            _message.value = "Institution removed."
+        }
+    }
+
+    fun connectPlaidSandbox(settings: AppSettings) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _busy.value = true
+            try {
+                val sbSettings = settings.copy(plaidEnv = "sandbox")
+                db.saveSettings(sbSettings)
+                val exRes = PlaidClient.connectSandboxInstant(sbSettings.plaidClientId, sbSettings.plaidSecret)
+                exRes.onSuccess { ex ->
+                    val linked = sbSettings.copy(
+                        plaidAccessToken = ex.accessToken,
+                        plaidInstitutionName = ex.institutionName,
+                    )
+                    db.saveSettings(linked)
+                    val sync = PlaidClient.syncBankData(db, linked)
+                    db.saveSettings(linked.copy(plaidCursor = sync.newCursor))
+                    _snapshot.value = db.buildSnapshot()
+                    _message.value = sync.message
+                }.onFailure { err ->
+                    _message.value = err.message ?: "Plaid Sandbox connection failed."
+                }
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun syncPlaidNow(settings: AppSettings) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _busy.value = true
+            try {
+                val saved = db.getSettings().copy(
+                    plaidEnv = settings.plaidEnv,
+                    plaidClientId = settings.plaidClientId,
+                    plaidSecret = settings.plaidSecret,
+                )
+                db.saveSettings(saved)
+                val sync = PlaidClient.syncBankData(db, saved)
+                if (sync.ok && sync.newCursor != saved.plaidCursor) {
+                    db.saveSettings(saved.copy(plaidCursor = sync.newCursor))
+                }
+                _snapshot.value = db.buildSnapshot()
+                _message.value = sync.message
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun clearAllData() {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.clearAllUserData()
+            refresh()
+            _message.value = "All transactions, debts & logs cleared."
+        }
+    }
+}

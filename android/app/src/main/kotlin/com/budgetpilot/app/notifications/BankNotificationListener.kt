@@ -1,0 +1,106 @@
+package com.budgetpilot.app.notifications
+
+import android.app.Notification
+import android.content.ComponentName
+import android.content.Context
+import android.provider.Settings
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import com.budgetpilot.app.data.BudgetPilotDbHelper
+import com.budgetpilot.app.data.TransactionItem
+import java.time.LocalDate
+
+class BankNotificationListener : NotificationListenerService() {
+
+    companion object {
+        // Common Android banking, card, wallet, and payment app package prefixes/names
+        private val WATCHED_PACKAGES = setOf(
+            "com.chase.sig.android",
+            "com.google.android.apps.walletnfcrel",
+            "com.americanexpress.android.acctsvcs.us",
+            "com.konylabs.capitalone",
+            "com.infonow.bofa",
+            "com.citi.citimobile",
+            "com.discoverfinancial.mobile",
+            "com.wf.wellsfargomobile",
+            "com.venmo",
+            "com.squareup.cash",
+            "com.paypal.android.p2pmobile",
+            "com.google.android.gm", // Gmail alerts from Chase/cards
+        )
+
+        private val BANK_TEXT_HINTS = listOf(
+            "chase", "american express", "amex", "capital one", "bank of america",
+            "citi", "discover", "wells fargo", "google wallet", "card ending", "venmo",
+        )
+
+        fun isListenerEnabled(context: Context): Boolean {
+            val flat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners") ?: return false
+            val target = ComponentName(context, BankNotificationListener::class.java).flattenToString()
+            return flat.contains(target) || flat.contains(context.packageName)
+        }
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        val notif = sbn?.notification ?: return
+        val pkg = sbn.packageName ?: return
+        // Ignore our own BudgetPilot notifications to prevent loops!
+        if (pkg == packageName) return
+
+        val extras = notif.extras ?: return
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+        val text = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+            ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        val combinedLower = "$title $text".lowercase()
+
+        val isWatchedApp = pkg in WATCHED_PACKAGES
+        val hasBankHint = BANK_TEXT_HINTS.any { it in combinedLower }
+        if (!isWatchedApp && !hasBankHint) return
+        // For Gmail notifications, require a bank/card hint so normal emails are skipped
+        if (pkg == "com.google.android.gm" && !hasBankHint) return
+
+        val parsed = CardAlertParser.parse(title, text, sourceLabel = "android_notif") ?: return
+        val db = BudgetPilotDbHelper.getInstance(applicationContext)
+
+        // Deduplicate by (package + postTime bucket + title/text hash) so notification updates never double-count
+        val dedupKey = "notif:$pkg:${sbn.postTime / 60_000}:${combinedLower.hashCode()}"
+        if (db.isAlertProcessed(dedupKey)) return
+
+        when (parsed) {
+            is ParsedCardAlert.Purchase -> {
+                val tx = db.addTransaction(
+                    TransactionItem(
+                        date = parsed.date.ifBlank { LocalDate.now().toString() },
+                        merchant = parsed.merchant,
+                        category = parsed.category,
+                        amount = parsed.amount,
+                        txType = "expense",
+                        source = "notification",
+                        notes = parsed.notes,
+                    )
+                )
+                db.markAlertProcessed(dedupKey, "purchase", "$${tx.amount} at ${tx.merchant}")
+                val snap = db.buildSnapshot()
+                LocalAlertNotifier.notifyForPurchase(applicationContext, db, tx, snap.analytics)
+                com.budgetpilot.app.widget.DailySpendWidgetProvider.updateAll(applicationContext)
+            }
+            is ParsedCardAlert.BalanceUpdate -> {
+                var matchedName: String? = null
+                if (parsed.cardLast4.isNotBlank()) {
+                    val match = db.listDebts().firstOrNull { parsed.cardLast4 in it.name }
+                    if (match != null) {
+                        db.updateDebtBalance(match.id, parsed.balance)
+                        matchedName = match.name
+                    }
+                }
+                db.markAlertProcessed(dedupKey, "balance", "Balance $${parsed.balance} (${parsed.cardLast4})")
+                val msg = if (matchedName != null) {
+                    "Updated $matchedName balance to $${"%.2f".format(parsed.balance)} (not counted as new spending)."
+                } else {
+                    "Detected balance alert $${"%.2f".format(parsed.balance)} (card ${parsed.cardLast4.ifBlank { "N/A" }}). Add last 4 digits to your debt name to auto-sync."
+                }
+                db.logAlert("Card Balance Alert Detected", msg, "default", "notification")
+            }
+        }
+    }
+}

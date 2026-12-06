@@ -1,0 +1,309 @@
+"""Unit and integration tests for BudgetPilot engines, SQLite DB, regression, and webhook parser."""
+
+from datetime import date, timedelta
+import io
+import json
+import os
+import tempfile
+import unittest
+
+from analytics import fit_ridge_multiple_regression, run_spending_analytics
+from app import build_full_snapshot, make_handler, parse_csv_transactions
+from db import FinanceDB, infer_category
+from email_scraper import parse_card_alert_email
+from finance_engine import (
+    US_STATES,
+    calculate_paycheck,
+    calculate_rent_affordability,
+    compare_debt_strategies,
+    simulate_debt_strategy,
+)
+from gemini_client import chat_with_coach, generate_daily_summary
+from notifications import dispatch_purchase_alert, parse_android_notification
+
+
+class TestPaycheckEngine(unittest.TestCase):
+    def test_all_states_supported(self):
+        self.assertGreaterEqual(len(US_STATES), 51)
+        for st in ("CA", "TX", "NY", "FL", "WA", "IL", "MA", "DC"):
+            res = calculate_paycheck({"gross_annual": 80000, "state": st, "pay_frequency": "biweekly"})
+            self.assertGreater(res["net_per_paycheck"], 1500)
+            self.assertLess(res["net_annual"], 80000)
+
+    def test_no_tax_state_higher_take_home_than_ca(self):
+        tx = calculate_paycheck({"gross_annual": 90000, "state": "TX", "pay_frequency": "biweekly"})
+        ca = calculate_paycheck({"gross_annual": 90000, "state": "CA", "pay_frequency": "biweekly"})
+        self.assertEqual(tx["breakdown_annual"]["state_tax"], 0.0)
+        self.assertGreater(ca["breakdown_annual"]["state_tax"], 3000.0)
+        self.assertGreater(tx["net_annual"], ca["net_annual"])
+
+    def test_hourly_and_biweekly_bonus_paychecks(self):
+        res = calculate_paycheck(
+            {
+                "pay_type": "hourly",
+                "hourly_rate": 35.0,
+                "hours_per_week": 40,
+                "pay_frequency": "biweekly",
+                "state": "CO",
+            }
+        )
+        self.assertAlmostEqual(res["gross_annual"], 72800.0, places=2)
+        self.assertAlmostEqual(res["monthly_net_budget_base"], res["net_per_paycheck"] * 2.0, places=1)
+        self.assertGreater(res["extra_paychecks_annual"], 3500.0)
+
+    def test_401k_does_not_reduce_fica_but_health_does(self):
+        base = calculate_paycheck({"gross_annual": 80000, "state": "TX", "retirement_401k_pct": 0, "health_insurance_per_paycheck": 0})
+        with_401k = calculate_paycheck({"gross_annual": 80000, "state": "TX", "retirement_401k_pct": 10, "health_insurance_per_paycheck": 0})
+        with_health = calculate_paycheck({"gross_annual": 80000, "state": "TX", "retirement_401k_pct": 0, "health_insurance_per_paycheck": 150})
+        self.assertAlmostEqual(base["breakdown_annual"]["fica_tax"], with_401k["breakdown_annual"]["fica_tax"], places=2)
+        self.assertLess(with_health["breakdown_annual"]["fica_tax"], base["breakdown_annual"]["fica_tax"])
+
+
+class TestDebtAndRentEngines(unittest.TestCase):
+    def setUp(self):
+        self.debts = [
+            {"id": 1, "name": "Card A", "balance": 6000, "apr": 26.0, "min_payment": 180},
+            {"id": 2, "name": "Card B", "balance": 2000, "apr": 15.0, "min_payment": 70},
+            {"id": 3, "name": "Loan C", "balance": 8000, "apr": 7.5, "min_payment": 220},
+        ]
+
+    def test_avalanche_beats_snowball_and_minimums(self):
+        cmp = compare_debt_strategies(self.debts, extra_monthly=400.0)
+        self.assertLess(cmp["avalanche"]["total_interest"], cmp["minimums_only"]["total_interest"])
+        self.assertLessEqual(cmp["avalanche"]["total_interest"], cmp["snowball"]["total_interest"])
+        self.assertLess(cmp["avalanche"]["months"], cmp["minimums_only"]["months"])
+
+    def test_zero_debts_handled_cleanly(self):
+        sim = simulate_debt_strategy([], extra_monthly=300)
+        self.assertTrue(sim["debt_free"])
+        self.assertEqual(sim["months"], 0)
+
+    def test_rent_tiers_monotonic_and_danger_detection(self):
+        pc = calculate_paycheck({"gross_annual": 75000, "state": "CA", "pay_frequency": "biweekly"})
+        rent_ok = calculate_rent_affordability(pc, self.debts, candidate_rent=1300)
+        tiers = rent_ok["tiers"]
+        self.assertLessEqual(tiers["debt_crusher_rent"], tiers["balanced_rent"])
+        self.assertLessEqual(tiers["balanced_rent"], tiers["hard_ceiling_rent"])
+
+        rent_high = calculate_rent_affordability(pc, self.debts, candidate_rent=4200)
+        self.assertEqual(rent_high["candidate"]["verdict"], "danger")
+        self.assertLess(rent_high["candidate"]["monthly_surplus"], 0)
+
+
+class TestRegressionAnalytics(unittest.TestCase):
+    def test_ridge_regression_recovers_weekend_lift(self):
+        # Synthetic dataset: base=$20/day + $35/day on weekends
+        X = []
+        y = []
+        for i in range(40):
+            is_wk = 1.0 if (i % 7 in (4, 5, 6)) else 0.0
+            X.append([1.0, i / 39.0, is_wk, 0.0])
+            y.append(20.0 + 35.0 * is_wk)
+        res = fit_ridge_multiple_regression(X, y, ridge_lambda=0.05)
+        self.assertGreater(res["r_squared"], 0.98)
+        self.assertAlmostEqual(res["beta"][0], 20.0, delta=1.0)
+        self.assertAlmostEqual(res["beta"][2], 35.0, delta=1.5)
+
+    def test_full_analytics_and_debt_recommendations(self):
+        today = date(2026, 12, 15)
+        txs = []
+        for i in range(30):
+            d = today - timedelta(days=i)
+            is_wk = d.weekday() in (4, 5, 6)
+            txs.append(
+                {
+                    "date": d.isoformat(),
+                    "merchant": "Dining Spot",
+                    "category": "Dining Out",
+                    "amount": 55.0 if is_wk else 15.0,
+                    "tx_type": "expense",
+                }
+            )
+        budgets = [{"category": "Dining Out", "monthly_limit": 250.0, "kind": "discretionary"}]
+        debts = [{"id": 1, "name": "Card", "balance": 5000, "apr": 24.0, "min_payment": 150}]
+        pc = calculate_paycheck({"gross_annual": 75000, "state": "TX"})
+        an = run_spending_analytics(txs, budgets, debts, pc, {"extra_debt_payment": 200}, as_of=today)
+
+        self.assertGreater(an["regression_model"]["coefficients"]["weekend_lift_daily"], 25.0)
+        self.assertEqual(an["category_forecasts"][0]["category"], "Dining Out")
+        self.assertEqual(an["category_forecasts"][0]["status"], "over_pace")
+        self.assertGreater(len(an["optimization"]["top_recommendations"]), 0)
+        self.assertGreater(an["optimization"]["top_recommendations"][0]["debt_months_saved"], 0)
+
+
+class TestAndroidNotificationsAndDB(unittest.TestCase):
+    def test_android_notification_parsing(self):
+        cases = [
+            ("Google Wallet: You spent $18.45 at Chipotle Mexican Grill with card 4242", 18.45, "Dining Out"),
+            ("Chase: A $64.20 charge at TRADER JOE'S #124 was authorized.", 64.20, "Groceries"),
+            ("Amex: $31.50 purchase at DoorDash on your card", 31.50, "Delivery & Coffee"),
+            ("Capital One: $129.99 transaction at Amazon.com", 129.99, "Shopping"),
+        ]
+        for raw, exp_amt, exp_cat in cases:
+            parsed = parse_android_notification(raw)
+            self.assertAlmostEqual(parsed["amount"], exp_amt, places=2)
+            self.assertEqual(parsed["category"], exp_cat)
+
+    def test_db_lifecycle_csv_and_local_ai(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = FinanceDB(os.path.join(tmpdir, "test.db"))
+            snap = build_full_snapshot(db)
+            self.assertEqual(snap["profile"]["is_demo_data"], 1)
+            self.assertGreater(len(snap["debts"]), 0)
+
+            # CSV import
+            csv_data = "Date,Description,Amount\n2026-12-01,Starbucks Coffee,-7.45\n2026-12-02,Shell Gas Station,45.00\n"
+            parsed = parse_csv_transactions(csv_data)
+            self.assertEqual(len(parsed), 2)
+            self.assertEqual(parsed[0]["category"], "Delivery & Coffee")
+            self.assertEqual(parsed[1]["category"], "Transportation")
+
+            # Add transaction & dispatch alert (logged locally since ntfy disabled)
+            tx = db.add_transaction({"merchant": "DoorDash", "amount": 42.0, "category": "Auto"})
+            self.assertEqual(tx["category"], "Delivery & Coffee")
+            snap2 = build_full_snapshot(db)
+            alert = dispatch_purchase_alert(db, tx, snap2["analytics"])
+            self.assertEqual(alert["status"], "logged")
+
+            # Local fallback chat & summary
+            reply, model = chat_with_coach("How much rent can I afford?", [], snap2, db.get_settings())
+            self.assertEqual(model, "local-fallback")
+            self.assertIn("Debt-Crusher Rent", reply)
+
+            summary, smodel = generate_daily_summary(snap2, db.get_settings())
+            self.assertEqual(smodel, "local-fallback")
+            self.assertIn("Today's Pulse", summary)
+
+            # Wipe demo data
+            db.wipe_demo_for_fresh_start()
+            self.assertEqual(len(db.list_debts()), 0)
+            self.assertEqual(len(db.list_transactions()), 0)
+            self.assertEqual(db.get_profile()["is_demo_data"], 0)
+
+
+class _FakeSocket:
+    def __init__(self, raw_request: bytes):
+        self._rfile = io.BytesIO(raw_request)
+        self._wfile = io.BytesIO()
+
+    def makefile(self, mode: str, *args, **kwargs):
+        return self._rfile if "r" in mode else self._wfile
+
+    def sendall(self, data: bytes):
+        self._wfile.write(data)
+
+    def close(self):
+        pass
+
+
+class _DummyServer:
+    server_name = "127.0.0.1"
+    server_port = 8765
+
+
+class TestHTTPAPI(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db = FinanceDB(os.path.join(self.tmpdir.name, "http_test.db"))
+        os.environ["QUIET_LOGS"] = "1"
+        self.handler_cls = make_handler(self.db, 8765)
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _req(self, method: str, path: str, body=None, headers=None):
+        hdrs = {"Host": "127.0.0.1:8765"}
+        hdrs.update(headers or {})
+        payload = b""
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+            hdrs["Content-Length"] = str(len(payload))
+        header_lines = "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
+        raw_req = f"{method} {path} HTTP/1.1\r\n{header_lines}\r\n".encode("utf-8") + payload
+        sock = _FakeSocket(raw_req)
+        self.handler_cls(sock, ("127.0.0.1", 55555), _DummyServer())
+        raw_resp = sock._wfile.getvalue().decode("utf-8", errors="replace")
+        head, _, resp_body = raw_resp.partition("\r\n\r\n")
+        status_line = head.splitlines()[0]
+        status_code = int(status_line.split()[1])
+        return status_code, resp_body
+
+    def test_static_and_api_end_to_end(self):
+        for static_path in ("/", "/styles.css", "/app.js", "/manifest.json"):
+            code, raw = self._req("GET", static_path)
+            self.assertEqual(code, 200, f"Failed GET {static_path}")
+            self.assertGreater(len(raw), 50)
+
+        code, raw = self._req("GET", "/api/dashboard")
+        self.assertEqual(code, 200)
+        dash = json.loads(raw)
+        self.assertGreater(dash["paycheck"]["net_per_paycheck"], 1000)
+        self.assertGreater(dash["debt_comparison"]["total_debt"], 0)
+        self.assertIn("equation", dash["analytics"]["regression_model"])
+
+        # Log transaction -> live regression + alert
+        code, raw = self._req("POST", "/api/transactions", {"merchant": "Chipotle", "amount": 16.50, "category": "Auto"})
+        self.assertEqual(code, 201)
+        tx_res = json.loads(raw)
+        self.assertEqual(tx_res["transaction"]["category"], "Dining Out")
+        self.assertIn("alert", tx_res)
+
+        # Android webhook with token verification
+        token = dash["settings"]["webhook_token"]
+        code_bad, _ = self._req("POST", "/api/webhook/transaction", {"raw_text": "Paid $12.00 at Starbucks"})
+        self.assertEqual(code_bad, 401)
+        code_ok, raw_ok = self._req(
+            "POST",
+            "/api/webhook/transaction",
+            {"raw_text": "Google Wallet: Paid $19.25 at Trader Joe's with card 4242"},
+            headers={"X-Webhook-Token": token},
+        )
+        self.assertEqual(code_ok, 201)
+        self.assertEqual(json.loads(raw_ok)["transaction"]["category"], "Groceries")
+
+        # Chat + Daily Summary endpoints
+        code, raw = self._req("POST", "/api/chat", {"message": "What is my paycheck after taxes?"})
+        self.assertEqual(code, 200)
+        self.assertIn("Estimated Net Paycheck", json.loads(raw)["reply"]["content"])
+
+        code, raw = self._req("POST", "/api/summaries/generate", {"push_to_phone": False})
+        self.assertEqual(code, 200)
+        self.assertIn("Today's Pulse", json.loads(raw)["summary"]["content"])
+
+        # Email alert parser & import endpoint
+        tx_parsed = parse_card_alert_email(
+            "Your $41.20 transaction with CHIPOTLE MEXICAN GRILL",
+            "You made a $41.20 transaction with CHIPOTLE MEXICAN GRILL on your Chase card ending in 4242.",
+            sender="no.reply.alerts@chase.com",
+        )
+        self.assertEqual(tx_parsed["kind"], "transaction")
+        self.assertAlmostEqual(tx_parsed["amount"], 41.20, places=2)
+        self.assertEqual(tx_parsed["category"], "Dining Out")
+        self.assertEqual(tx_parsed["card_last4"], "4242")
+
+        bal_parsed = parse_card_alert_email(
+            "Your Chase daily balance alert",
+            "Your current balance is $6,420.55 on account ending in 4242.",
+            sender="no.reply.alerts@chase.com",
+        )
+        self.assertEqual(bal_parsed["kind"], "balance")
+        self.assertAlmostEqual(bal_parsed["balance"], 6420.55, places=2)
+        self.assertEqual(bal_parsed["card_last4"], "4242")
+
+        code, raw = self._req(
+            "POST",
+            "/api/email/test-parse",
+            {
+                "subject": "Your $29.15 transaction with TRADER JOE'S",
+                "body": "You made a $29.15 transaction with TRADER JOE'S on your Chase card ending in 4242.",
+                "import_now": True,
+            },
+        )
+        self.assertEqual(code, 200)
+        em_res = json.loads(raw)
+        self.assertEqual(em_res["transaction"]["category"], "Groceries")
+
+
+if __name__ == "__main__":
+    unittest.main()

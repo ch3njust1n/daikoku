@@ -1,0 +1,1211 @@
+#!/usr/bin/env python3
+"""BudgetPilot — Local-First Personal Finance, Debt Optimizer, Real-Time Regression,
+Gemini AI Coach (Chat + Speech), and Android Real-Time Alert Web App.
+
+Zero external dependencies: runs on standard Python 3.9+ and SQLite.
+"""
+
+import argparse
+import csv
+from datetime import date, datetime, timedelta
+from http import HTTPStatus
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import mimetypes
+import os
+import re
+import socket
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+from analytics import run_spending_analytics
+from coach_agent import cancel_pending_action, execute_confirmed_action, run_coach_agent
+from db import DEFAULT_DB_PATH, FinanceDB, infer_category
+from email_scraper import parse_card_alert_email, sync_imap_mailbox
+from finance_engine import (
+    US_STATES,
+    calculate_paycheck,
+    calculate_rent_affordability,
+    compare_debt_strategies,
+)
+from forecast_engine import run_financial_forecast
+from gemini_client import chat_with_coach, generate_daily_summary, list_available_gemini_models
+from notifications import dispatch_purchase_alert, parse_android_notification, send_ntfy_push
+from plaid_sync import (
+    complete_hosted_link,
+    connect_sandbox_instant,
+    create_hosted_link,
+    sync_plaid_to_server_db,
+)
+
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+
+_AGENT_TYPING_LOCK = threading.Lock()
+_ACTIVE_AGENT_RUNS = 0
+
+
+def _set_agent_run_delta(delta: int) -> None:
+    global _ACTIVE_AGENT_RUNS
+    with _AGENT_TYPING_LOCK:
+        _ACTIVE_AGENT_RUNS = max(0, _ACTIVE_AGENT_RUNS + delta)
+
+
+def _is_agent_typing() -> bool:
+    with _AGENT_TYPING_LOCK:
+        return _ACTIVE_AGENT_RUNS > 0
+
+
+def load_dotenv(path: str) -> None:
+    """Minimal .env loader (does not overwrite existing environment variables)."""
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k and k not in os.environ:
+                    os.environ[k] = v
+    except OSError:
+        pass
+
+
+def detect_lan_ip() -> str:
+    """Best-effort detection of the Mac's local Wi-Fi IP for Android LAN testing."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(0.5)
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+
+
+def mask_settings(settings: Dict[str, str]) -> Dict[str, Any]:
+    """Return settings safe for sending to the frontend (masks Gemini API key & email password)."""
+    key = settings.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or ""
+    has_key = bool(key.strip())
+    masked_key = f"••••{key[-4:]}" if len(key) >= 4 else ("••••" if has_key else "")
+    email_pw = settings.get("email_password") or ""
+    has_email_pw = bool(email_pw.strip())
+    return {
+        "gemini_api_key_masked": masked_key,
+        "gemini_key_configured": has_key,
+        "gemini_model": settings.get("gemini_model", "gemini-3.8-flash"),
+        "gemini_thinking_level": settings.get("gemini_thinking_level", "AUTO"),
+        "ntfy_enabled": settings.get("ntfy_enabled", "0") == "1",
+        "ntfy_server": settings.get("ntfy_server", "https://ntfy.sh"),
+        "ntfy_topic": settings.get("ntfy_topic", ""),
+        "ntfy_alert_mode": settings.get("ntfy_alert_mode", "every_purchase"),
+        "daily_summary_enabled": settings.get("daily_summary_enabled", "1") == "1",
+        "daily_summary_time": settings.get("daily_summary_time", "20:00"),
+        "webhook_token": settings.get("webhook_token", ""),
+        "email_enabled": settings.get("email_enabled", "0") == "1",
+        "email_imap_host": settings.get("email_imap_host", "imap.gmail.com"),
+        "email_imap_port": settings.get("email_imap_port", "993"),
+        "email_username": settings.get("email_username", ""),
+        "email_password_masked": "••••••••" if has_email_pw else "",
+        "email_password_configured": has_email_pw,
+        "email_folder": settings.get("email_folder", "INBOX"),
+        "email_poll_minutes": settings.get("email_poll_minutes", "5"),
+        "email_lookback_days": settings.get("email_lookback_days", "7"),
+        "email_sender_filter": settings.get(
+            "email_sender_filter",
+            "chase,americanexpress,amex,capitalone,bankofamerica,citi,discover,wellsfargo,alerts",
+        ),
+    }
+
+
+def build_full_snapshot(db: FinanceDB, server_port: int = 8765) -> Dict[str, Any]:
+    """Compute the complete live dashboard state from SQLite."""
+    profile = db.get_profile()
+    debts = db.list_debts()
+    budgets = db.list_budgets()
+    transactions = db.list_transactions(limit=600)
+    settings = db.get_settings()
+
+    paycheck = calculate_paycheck(profile)
+    extra_debt = max(0.0, float(profile.get("extra_debt_payment") or 0.0))
+    debt_comparison = compare_debt_strategies(debts, extra_monthly=extra_debt)
+
+    discretionary_budget = sum(
+        float(b["monthly_limit"]) for b in budgets if b.get("kind") == "discretionary"
+    )
+    rent = calculate_rent_affordability(
+        paycheck=paycheck,
+        debts=debts,
+        candidate_rent=float(profile.get("candidate_rent") or 0.0),
+        utilities_monthly=float(profile.get("utilities_monthly") or 175.0),
+        non_rent_essentials=float(profile.get("non_rent_essentials") or 750.0),
+        discretionary_budget=discretionary_budget or 450.0,
+    )
+    analytics = run_spending_analytics(
+        transactions=transactions,
+        budgets=budgets,
+        debts=debts,
+        paycheck=paycheck,
+        profile=profile,
+    )
+
+    payoff_plan = None
+    try:
+        raw_plan = settings.get("payoff_plan_json") or ""
+        if raw_plan.strip():
+            payoff_plan = json.loads(raw_plan)
+    except Exception:
+        payoff_plan = None
+
+    return {
+        "profile": profile,
+        "paycheck": paycheck,
+        "rent": rent,
+        "debts": debts,
+        "investments": db.list_investments(),
+        "payoff_plan": payoff_plan,
+        "plaid_items": [
+            {
+                "id": i["id"],
+                "institution_name": i["institution_name"],
+                "item_type": i["item_type"],
+                "last_synced": i["last_synced"],
+            }
+            for i in db.list_plaid_items()
+        ],
+        "debt_comparison": debt_comparison,
+        "budgets": budgets,
+        "analytics": analytics,
+        "recent_transactions": transactions[:250],
+        "daily_summaries": db.list_daily_summaries(limit=15),
+        "notification_logs": db.list_notification_logs(limit=25),
+        "processed_emails": db.list_processed_emails(limit=15),
+        "settings": mask_settings(settings),
+        "states": US_STATES,
+        "network": {
+            "lan_ip": detect_lan_ip(),
+            "port": server_port,
+        },
+    }
+
+
+def parse_csv_transactions(csv_text: str) -> List[Dict[str, Any]]:
+    """Flexibly parse bank/credit-card CSV exports into normalized expense rows."""
+    cleaned = csv_text.strip()
+    if not cleaned:
+        return []
+    reader = csv.DictReader(io.StringIO(cleaned))
+    if not reader.fieldnames:
+        return []
+
+    headers = {h.lower().strip(): h for h in reader.fieldnames if h}
+
+    def pick_col(candidates: List[str]) -> Optional[str]:
+        for cand in candidates:
+            for low, orig in headers.items():
+                if cand in low:
+                    return orig
+        return None
+
+    date_col = pick_col(["date", "posted", "trans"])
+    desc_col = pick_col(["description", "merchant", "name", "payee", "memo", "details"])
+    amt_col = pick_col(["amount", "debit", "charge", "total", "value"])
+    cat_col = pick_col(["category", "type"])
+
+    if not desc_col or not amt_col:
+        raise ValueError("CSV must contain at least Description/Merchant and Amount columns.")
+
+    rows: List[Dict[str, Any]] = []
+    for raw in reader:
+        raw_desc = (raw.get(desc_col) or "").strip()
+        raw_amt = (raw.get(amt_col) or "").replace("$", "").replace(",", "").strip()
+        if not raw_desc or not raw_amt:
+            continue
+        try:
+            val = float(raw_amt)
+        except ValueError:
+            continue
+        if abs(val) < 0.01:
+            continue
+        # Skip obvious credit-card payment/refund credits when labeled clearly
+        low_desc = raw_desc.lower()
+        if any(skip in low_desc for skip in ("autopay payment", "thank you", "direct deposit", "payroll")):
+            continue
+
+        raw_date = (raw.get(date_col) or "").strip() if date_col else ""
+        parsed_date = date.today().isoformat()
+        for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y", "%Y/%m/%d", "%m-%d-%Y"):
+            try:
+                parsed_date = datetime.strptime(raw_date[:10], fmt).date().isoformat()
+                break
+            except ValueError:
+                continue
+
+        cat = (raw.get(cat_col) or "").strip() if cat_col else ""
+        if not cat or cat.lower() in ("debit", "sale", "purchase", "expense"):
+            cat = infer_category(raw_desc)
+
+        rows.append(
+            {
+                "date": parsed_date,
+                "merchant": raw_desc[:80],
+                "category": cat,
+                "amount": round(abs(val), 2),
+                "tx_type": "expense",
+                "source": "csv_import",
+                "notes": "Imported via CSV",
+            }
+        )
+    return rows
+
+
+class DailySummaryScheduler(threading.Thread):
+    """Lightweight daemon thread that generates & pushes a daily summary once per day."""
+
+    def __init__(self, db: FinanceDB, port: int):
+        super().__init__(daemon=True)
+        self.db = db
+        self.port = port
+        self._stop_event = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def run(self) -> None:
+        while not self._stop_event.wait(45.0):
+            try:
+                settings = self.db.get_settings()
+                if settings.get("daily_summary_enabled") != "1":
+                    continue
+                target_hhmm = settings.get("daily_summary_time", "20:00")
+                now = datetime.now()
+                today_str = now.date().isoformat()
+                if now.strftime("%H:%M") < target_hhmm:
+                    continue
+                if self.db.has_summary_for_date(today_str):
+                    continue
+
+                snapshot = build_full_snapshot(self.db, self.port)
+                content, model_used = generate_daily_summary(snapshot, settings)
+                pushed = False
+                if settings.get("ntfy_enabled") == "1" and settings.get("ntfy_topic"):
+                    plain = re.sub(r"\*\*", "", content)
+                    ok, err = send_ntfy_push(
+                        settings.get("ntfy_server", "https://ntfy.sh"),
+                        settings.get("ntfy_topic", ""),
+                        title=f"BudgetPilot Daily Summary ({today_str})",
+                        message=plain[:900],
+                        priority="default",
+                        tags="bar_chart,memo",
+                    )
+                    pushed = ok
+                    self.db.log_notification(
+                        channel="ntfy_android",
+                        title=f"Daily Summary ({today_str})",
+                        message=plain[:300],
+                        priority="default",
+                        status="sent" if ok else "failed",
+                        error=err,
+                    )
+                self.db.add_daily_summary(today_str, content, model_used, pushed_to_phone=pushed)
+            except Exception:
+                # Never crash background thread
+                continue
+
+
+class EmailSyncScheduler(threading.Thread):
+    """Background daemon that polls IMAP for new Chase/credit-card alert emails when enabled."""
+
+    def __init__(self, db: FinanceDB, port: int):
+        super().__init__(daemon=True)
+        self.db = db
+        self.port = port
+        self._stop_event = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def run(self) -> None:
+        while not self._stop_event.wait(60.0):
+            try:
+                settings = self.db.get_settings()
+                if settings.get("email_enabled") != "1":
+                    continue
+                if not settings.get("email_username") or not settings.get("email_password"):
+                    continue
+                poll_mins = max(1, int(settings.get("email_poll_minutes") or "5"))
+                # Run on poll_mins intervals
+                if datetime.now().minute % poll_mins != 0:
+                    continue
+                sync_imap_mailbox(
+                    self.db,
+                    settings,
+                    dispatch_alert_fn=dispatch_purchase_alert,
+                    build_snapshot_fn=lambda: build_full_snapshot(self.db, self.port),
+                )
+            except Exception:
+                continue
+
+
+class PlaidSyncScheduler(threading.Thread):
+    """Background daemon that periodically pulls Plaid into finance.db, firing CDC triggers to Android."""
+
+    def __init__(self, db: FinanceDB):
+        super().__init__(daemon=True)
+        self.db = db
+        self._stop_event = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def run(self) -> None:
+        while not self._stop_event.wait(60.0):
+            try:
+                s = self.db.get_settings()
+                if not s.get("plaid_access_token") or not s.get("plaid_client_id") or not s.get("plaid_secret"):
+                    continue
+                poll_mins = max(5, int(s.get("plaid_poll_minutes") or "15"))
+                if datetime.now().minute % poll_mins != 0:
+                    continue
+                sync_plaid_to_server_db(self.db)
+            except Exception:
+                continue
+
+
+def make_handler(db: FinanceDB, server_port: int):
+    """Create HTTP handler class bound to our SQLite instance."""
+
+    class BudgetPilotHandler(SimpleHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            # Quiet clean logs for API traffic
+            if os.environ.get("QUIET_LOGS") == "1":
+                return
+            super().log_message(format, *args)
+
+        def _send_json(self, payload: Any, status: int = 200) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            body = self.rfile.read(min(length, 2_000_000))
+            if not body:
+                return {}
+            return json.loads(body.decode("utf-8"))
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Webhook-Token")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            if path == "/api/health":
+                return self._send_json({"ok": True, "time": datetime.now().isoformat(timespec="seconds")})
+
+            if path == "/api/dashboard":
+                return self._send_json(build_full_snapshot(db, server_port))
+
+            if path == "/api/transactions":
+                cat = qs.get("category", [None])[0]
+                limit = int(qs.get("limit", ["300"])[0])
+                return self._send_json({"transactions": db.list_transactions(limit=limit, category=cat)})
+
+            if path == "/api/chat":
+                return self._send_json(
+                    {
+                        "messages": db.list_chat_messages(limit=80),
+                        "pending_actions": db.list_pending_actions(limit=30),
+                        "agent_typing": _is_agent_typing(),
+                    }
+                )
+
+            if path == "/api/agent/actions":
+                return self._send_json({"actions": db.list_pending_actions(limit=30)})
+
+            if path == "/api/settings":
+                return self._send_json(mask_settings(db.get_settings()))
+
+            if path == "/api/cdc/events":
+                settings = db.get_settings()
+                expected = settings.get("webhook_token", "")
+                provided = (self.headers.get("X-Webhook-Token") or qs.get("token", [""])[0]).strip()
+                if expected and provided != expected:
+                    return self._send_json({"error": "Invalid token"}, status=401)
+                since_raw = str(qs.get("since", ["0"])[0] or "0").strip().lower()
+                since = db.latest_cdc_seq() if since_raw == "latest" else int(since_raw)
+                events = db.list_cdc_events(since_seq=since, limit=200)
+                return self._send_json({"latest_seq": db.latest_cdc_seq(), "events": events})
+
+            if path == "/api/cdc/stream":
+                settings = db.get_settings()
+                expected = settings.get("webhook_token", "")
+                provided = (self.headers.get("X-Webhook-Token") or qs.get("token", [""])[0]).strip()
+                if expected and provided != expected:
+                    return self._send_json({"error": "Invalid token"}, status=401)
+                since_raw = str(qs.get("since", ["0"])[0] or "0").strip().lower()
+                since = db.latest_cdc_seq() if since_raw == "latest" else int(since_raw)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+
+                last_seq = since
+                last_ping = time.time()
+                last_sent_typing = _is_agent_typing()
+                try:
+                    # Send initial hello + latest seq + live typing state
+                    hello = json.dumps({"latest_seq": db.latest_cdc_seq(), "connected": True, "typing": last_sent_typing})
+                    self.wfile.write(f"event: ready\ndata: {hello}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    while True:
+                        flushed = False
+                        cur_typing = _is_agent_typing()
+                        if cur_typing != last_sent_typing:
+                            last_sent_typing = cur_typing
+                            self.wfile.write(
+                                f"event: typing\ndata: {json.dumps({'typing': cur_typing})}\n\n".encode("utf-8")
+                            )
+                            flushed = True
+                        events = db.list_cdc_events(since_seq=last_seq, limit=50)
+                        for ev in events:
+                            last_seq = ev["seq"]
+                            data_str = json.dumps(ev)
+                            frame = f"id: {last_seq}\nevent: cdc\ndata: {data_str}\n\n"
+                            self.wfile.write(frame.encode("utf-8"))
+                            flushed = True
+                        if flushed:
+                            self.wfile.flush()
+                            last_ping = time.time()
+                        elif time.time() - last_ping >= 20.0:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            last_ping = time.time()
+                        time.sleep(0.35)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                return
+
+            if path == "/api/gemini/models":
+                settings = db.get_settings()
+                api_key = settings.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or ""
+                models, err = list_available_gemini_models(api_key)
+                if err:
+                    return self._send_json({"error": err, "models": []}, status=400)
+                return self._send_json({"models": models})
+
+            if path == "/api/data/export":
+                payload = json.dumps(db.export_all(), indent=2).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="daikoku-export-{date.today().isoformat()}.json"')
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            # Serve static files
+            self._serve_static(path)
+
+        def _serve_static(self, req_path: str) -> None:
+            rel = "index.html" if req_path in ("/", "") else req_path.lstrip("/")
+            # Prevent path traversal
+            full_path = os.path.normpath(os.path.join(STATIC_DIR, rel))
+            if not full_path.startswith(STATIC_DIR) or not os.path.isfile(full_path):
+                # Fallback to index.html for SPA routes
+                full_path = os.path.join(STATIC_DIR, "index.html")
+            if not os.path.isfile(full_path):
+                self.send_error(404, "Not found")
+                return
+            mime, _ = mimetypes.guess_type(full_path)
+            with open(full_path, "rb") as fh:
+                data = fh.read()
+            self.send_response(200)
+            self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8" if (mime or "").startswith("text/") or mime in ("application/javascript", "application/json") else (mime or "application/octet-stream"))
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path).path
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON: {exc}"}, status=400)
+
+            try:
+                if path == "/api/profile":
+                    db.update_profile(body)
+                    return self._send_json(build_full_snapshot(db, server_port))
+
+                if path == "/api/rent/simulate":
+                    profile = db.get_profile()
+                    debts = db.list_debts()
+                    budgets = db.list_budgets()
+                    paycheck = calculate_paycheck(profile)
+                    disc = sum(float(b["monthly_limit"]) for b in budgets if b.get("kind") == "discretionary")
+                    sim = calculate_rent_affordability(
+                        paycheck=paycheck,
+                        debts=debts,
+                        candidate_rent=float(body.get("candidate_rent", profile.get("candidate_rent", 1500))),
+                        utilities_monthly=float(body.get("utilities_monthly", profile.get("utilities_monthly", 175))),
+                        non_rent_essentials=float(body.get("non_rent_essentials", profile.get("non_rent_essentials", 750))),
+                        discretionary_budget=disc or 450.0,
+                    )
+                    return self._send_json(sim)
+
+                if path == "/api/debts":
+                    debt = db.add_debt(body)
+                    return self._send_json({"debt": debt, "snapshot": build_full_snapshot(db, server_port)}, status=201)
+
+                if path == "/api/budgets":
+                    updated = db.upsert_budget(
+                        str(body.get("category", "")),
+                        float(body.get("monthly_limit") or 0.0),
+                        str(body.get("kind", "discretionary")),
+                    )
+                    return self._send_json({"budget": updated, "snapshot": build_full_snapshot(db, server_port)})
+
+                if path == "/api/transactions":
+                    tx = db.add_transaction(body)
+                    snapshot = build_full_snapshot(db, server_port)
+                    alert = dispatch_purchase_alert(db, tx, snapshot["analytics"])
+                    snapshot["notification_logs"] = db.list_notification_logs(limit=25)
+                    return self._send_json({"transaction": tx, "alert": alert, "snapshot": snapshot}, status=201)
+
+                if path == "/api/transactions/import-csv":
+                    csv_text = str(body.get("csv_text") or "")
+                    parsed_rows = parse_csv_transactions(csv_text)
+                    inserted = [db.add_transaction(r) for r in parsed_rows]
+                    return self._send_json(
+                        {"imported_count": len(inserted), "snapshot": build_full_snapshot(db, server_port)}
+                    )
+
+                if path == "/api/webhook/transaction":
+                    settings = db.get_settings()
+                    expected_token = settings.get("webhook_token", "")
+                    provided_token = (
+                        self.headers.get("X-Webhook-Token")
+                        or str(body.get("token") or "")
+                    ).strip()
+                    if expected_token and provided_token != expected_token and not body.get("local_test"):
+                        return self._send_json({"error": "Invalid webhook token"}, status=401)
+
+                    if body.get("raw_text"):
+                        tx_payload = parse_android_notification(str(body["raw_text"]))
+                    else:
+                        tx_payload = {
+                            "amount": float(body.get("amount") or 0.0),
+                            "merchant": str(body.get("merchant") or "Android Purchase"),
+                            "category": str(body.get("category") or "Auto"),
+                            "notes": str(body.get("notes") or "Android webhook capture"),
+                        }
+                    tx_payload["source"] = "android_webhook"
+                    if body.get("date"):
+                        tx_payload["date"] = str(body["date"])[:10]
+
+                    tx = db.add_transaction(tx_payload)
+                    snapshot = build_full_snapshot(db, server_port)
+                    alert = dispatch_purchase_alert(db, tx, snapshot["analytics"])
+                    snapshot["notification_logs"] = db.list_notification_logs(limit=25)
+                    return self._send_json({"transaction": tx, "alert": alert, "snapshot": snapshot}, status=201)
+
+                if path == "/api/chat":
+                    user_msg = str(body.get("message") or "").strip()
+                    if not user_msg:
+                        return self._send_json({"error": "Message cannot be empty"}, status=400)
+                    history = db.list_chat_messages(limit=20)
+                    _set_agent_run_delta(1)
+                    try:
+                        db.add_chat_message("user", user_msg)
+                        reply, model_used, artifacts = run_coach_agent(
+                            user_msg,
+                            history,
+                            db,
+                            lambda: build_full_snapshot(db, server_port),
+                            db.get_settings(),
+                        )
+                        saved_reply = db.add_chat_message(
+                            "assistant",
+                            reply,
+                            model=model_used,
+                            artifacts_json=json.dumps(artifacts),
+                        )
+                    finally:
+                        _set_agent_run_delta(-1)
+                    return self._send_json(
+                        {
+                            "reply": saved_reply,
+                            "messages": db.list_chat_messages(limit=80),
+                            "pending_actions": db.list_pending_actions(limit=30),
+                            "snapshot": build_full_snapshot(db, server_port),
+                        }
+                    )
+
+                m_act_confirm = re.match(r"^/api/agent/actions/(\d+)/confirm$", path)
+                if m_act_confirm:
+                    aid = int(m_act_confirm.group(1))
+                    res = execute_confirmed_action(db, aid)
+                    return self._send_json(
+                        {
+                            **res,
+                            "pending_actions": db.list_pending_actions(limit=30),
+                            "snapshot": build_full_snapshot(db, server_port),
+                        },
+                        status=200 if res.get("ok") else 400,
+                    )
+
+                m_act_cancel = re.match(r"^/api/agent/actions/(\d+)/cancel$", path)
+                if m_act_cancel:
+                    aid = int(m_act_cancel.group(1))
+                    res = cancel_pending_action(db, aid)
+                    return self._send_json(
+                        {
+                            **res,
+                            "pending_actions": db.list_pending_actions(limit=30),
+                        },
+                        status=200 if res.get("ok") else 400,
+                    )
+
+                if path == "/api/analytics/forecast":
+                    snap = build_full_snapshot(db, server_port)
+                    fc = run_financial_forecast(
+                        snap,
+                        years=int(body.get("years") or 5),
+                        extra_monthly_override=body.get("extra_monthly"),
+                        spend_cut_monthly=float(body.get("spend_cut_monthly") or 0.0),
+                        expected_return_pct=float(body.get("expected_return_pct") or 8.0),
+                        volatility_pct=float(body.get("volatility_pct") or 15.0),
+                        inflation_pct=float(body.get("inflation_pct") or 3.0),
+                        salary_growth_pct=float(body.get("salary_growth_pct") or 3.0),
+                        real_dollars=bool(body.get("real_dollars", True)),
+                        trials=int(body.get("trials") or 400),
+                        strategy=str(body.get("strategy") or "avalanche"),
+                        lump_sum=float(body.get("lump_sum") or 0.0),
+                        use_budget_model=bool(body.get("use_budget_model", False)),
+                        est_rent=body.get("est_rent"),
+                        est_utilities=body.get("est_utilities"),
+                        est_food=body.get("est_food"),
+                        est_other_living=body.get("est_other_living"),
+                        est_savings=float(body.get("est_savings") or 0.0),
+                        est_invest=float(body.get("est_invest") or 0.0),
+                        custom_items=body.get("custom_items") if isinstance(body.get("custom_items"), list) else None,
+                    )
+                    return self._send_json(fc)
+
+                if path == "/api/payoff-plan":
+                    strategy = "snowball" if str(body.get("strategy") or "").lower() == "snowball" else "avalanche"
+                    use_budget_model = bool(body.get("use_budget_model", True))
+                    extra_m = max(0.0, float(body.get("extra_monthly") or 0.0))
+                    spend_cut = max(0.0, float(body.get("spend_cut_monthly") or 0.0))
+                    lump_sum = max(0.0, float(body.get("lump_sum") or 0.0))
+                    years = max(1, min(15, int(body.get("years") or 5)))
+                    exp_ret = float(body.get("expected_return_pct") or 8.0)
+                    infl = float(body.get("inflation_pct") or 3.0)
+                    real_d = bool(body.get("real_dollars", True))
+
+                    snap_pre = build_full_snapshot(db, server_port)
+                    fc = run_financial_forecast(
+                        snap_pre,
+                        years=years,
+                        extra_monthly_override=extra_m,
+                        spend_cut_monthly=spend_cut,
+                        expected_return_pct=exp_ret,
+                        inflation_pct=infl,
+                        real_dollars=real_d,
+                        strategy=strategy,
+                        lump_sum=lump_sum,
+                        use_budget_model=use_budget_model,
+                        est_rent=body.get("est_rent"),
+                        est_utilities=body.get("est_utilities"),
+                        est_food=body.get("est_food"),
+                        est_other_living=body.get("est_other_living"),
+                        est_savings=float(body.get("est_savings") or 0.0),
+                        est_invest=float(body.get("est_invest") or 0.0),
+                        custom_items=body.get("custom_items") if isinstance(body.get("custom_items"), list) else None,
+                    )
+                    effective_extra = float(fc["params"]["extra_monthly"])
+                    prof_updates: Dict[str, Any] = {
+                        "extra_debt_payment": effective_extra,
+                        "debt_strategy": strategy,
+                    }
+                    if body.get("est_rent") is not None:
+                        prof_updates["candidate_rent"] = float(body["est_rent"])
+                    if body.get("est_utilities") is not None:
+                        prof_updates["utilities_monthly"] = float(body["est_utilities"])
+                    db.update_profile(prof_updates)
+
+                    plan = {
+                        "strategy": strategy,
+                        "use_budget_model": use_budget_model,
+                        "extra_monthly": effective_extra,
+                        "monthly_debt_budget": fc["params"]["monthly_debt_budget"],
+                        "spend_cut_monthly": spend_cut,
+                        "lump_sum": lump_sum,
+                        "est_rent": fc["params"]["est_rent"],
+                        "est_utilities": fc["params"]["est_utilities"],
+                        "est_food": fc["params"]["est_food"],
+                        "est_other_living": fc["params"]["est_other_living"],
+                        "est_savings": fc["params"]["est_savings"],
+                        "est_invest": fc["params"]["est_invest"],
+                        "custom_items": fc["params"]["custom_items"],
+                        "years": years,
+                        "expected_return_pct": exp_ret,
+                        "inflation_pct": infl,
+                        "real_dollars": real_d,
+                        "debt_free_date": fc["milestones"]["debt_free"]["date"],
+                        "cards_paid_date": fc["milestones"]["cards_paid_off"]["date"],
+                        "account_payoffs": fc["account_payoffs"],
+                        "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    }
+                    db.update_settings({"payoff_plan_json": json.dumps(plan)})
+                    return self._send_json({"ok": True, "payoff_plan": plan, "forecast": fc, "snapshot": build_full_snapshot(db, server_port)})
+
+                if path == "/api/summaries/generate":
+                    snapshot = build_full_snapshot(db, server_port)
+                    settings = db.get_settings()
+                    content, model_used = generate_daily_summary(snapshot, settings)
+                    today_str = date.today().isoformat()
+                    pushed = False
+                    push_err = ""
+                    if body.get("push_to_phone") and settings.get("ntfy_topic"):
+                        plain = re.sub(r"\*\*", "", content)
+                        pushed, push_err = send_ntfy_push(
+                            settings.get("ntfy_server", "https://ntfy.sh"),
+                            settings.get("ntfy_topic", ""),
+                            title=f"BudgetPilot Daily Briefing ({today_str})",
+                            message=plain[:950],
+                            priority="default",
+                            tags="bar_chart,memo",
+                        )
+                        db.log_notification(
+                            channel="ntfy_android",
+                            title=f"Daily Briefing ({today_str})",
+                            message=plain[:300],
+                            priority="default",
+                            status="sent" if pushed else "failed",
+                            error=push_err,
+                        )
+                    summary = db.add_daily_summary(today_str, content, model_used, pushed_to_phone=pushed)
+                    return self._send_json(
+                        {
+                            "summary": summary,
+                            "push_error": push_err,
+                            "daily_summaries": db.list_daily_summaries(limit=15),
+                            "notification_logs": db.list_notification_logs(limit=25),
+                        }
+                    )
+
+                if path == "/api/settings":
+                    # Normalize booleans to "1"/"0"
+                    normalized = dict(body)
+                    for bool_key in ("ntfy_enabled", "daily_summary_enabled", "email_enabled"):
+                        if bool_key in normalized:
+                            normalized[bool_key] = "1" if normalized[bool_key] in (True, 1, "1", "true") else "0"
+                    db.update_settings(normalized)
+                    return self._send_json({"settings": mask_settings(db.get_settings())})
+
+                if path == "/api/plaid/link-token":
+                    if body:
+                        db.update_settings(body)
+                    s = db.get_settings()
+                    res, err = create_hosted_link(
+                        s.get("plaid_client_id", ""), s.get("plaid_secret", ""), s.get("plaid_env", "production")
+                    )
+                    if err:
+                        return self._send_json({"error": err}, status=400)
+                    db.update_settings({"plaid_link_token": res["link_token"]})
+                    return self._send_json(res)
+
+                if path == "/api/plaid/complete-link":
+                    if body:
+                        db.update_settings(body)
+                    s = db.get_settings()
+                    ex, err = complete_hosted_link(
+                        s.get("plaid_client_id", ""),
+                        s.get("plaid_secret", ""),
+                        s.get("plaid_env", "production"),
+                        s.get("plaid_link_token", ""),
+                    )
+                    if err:
+                        return self._send_json({"error": err}, status=400)
+                    db.update_settings(
+                        {"plaid_access_token": ex["access_token"], "plaid_institution_name": ex["institution_name"]}
+                    )
+                    sync_res = sync_plaid_to_server_db(db)
+                    sync_res["institution_name"] = ex["institution_name"]
+                    sync_res["snapshot"] = build_full_snapshot(db, server_port)
+                    return self._send_json(sync_res)
+
+                if path == "/api/plaid/sandbox-connect":
+                    if body:
+                        db.update_settings({**body, "plaid_env": "sandbox"})
+                    s = db.get_settings()
+                    ex, err = connect_sandbox_instant(s.get("plaid_client_id", ""), s.get("plaid_secret", ""))
+                    if err:
+                        return self._send_json({"error": err}, status=400)
+                    db.update_settings(
+                        {"plaid_access_token": ex["access_token"], "plaid_institution_name": ex["institution_name"]}
+                    )
+                    sync_res = sync_plaid_to_server_db(db)
+                    sync_res["snapshot"] = build_full_snapshot(db, server_port)
+                    return self._send_json(sync_res)
+
+                if path == "/api/plaid/sync":
+                    sync_res = sync_plaid_to_server_db(db)
+                    sync_res["snapshot"] = build_full_snapshot(db, server_port)
+                    return self._send_json(sync_res, status=200 if sync_res.get("ok") else 400)
+
+                if path == "/api/email/sync":
+                    settings = db.get_settings()
+                    res = sync_imap_mailbox(
+                        db,
+                        settings,
+                        dispatch_alert_fn=dispatch_purchase_alert,
+                        build_snapshot_fn=lambda: build_full_snapshot(db, server_port),
+                    )
+                    res["snapshot"] = build_full_snapshot(db, server_port)
+                    return self._send_json(res, status=200 if res.get("ok") else 400)
+
+                if path == "/api/email/test-parse":
+                    subject = str(body.get("subject") or "")
+                    email_body = str(body.get("body") or "")
+                    sender = str(body.get("sender") or "no.reply.alerts@chase.com")
+                    parsed = parse_card_alert_email(subject, email_body, sender=sender)
+                    if not parsed:
+                        return self._send_json(
+                            {"error": "Could not detect a card purchase or balance alert in that email text."},
+                            status=400,
+                        )
+                    imported_tx = None
+                    alert = None
+                    if body.get("import_now") and parsed["kind"] == "transaction":
+                        imported_tx = db.add_transaction(
+                            {
+                                "date": parsed["date"],
+                                "merchant": parsed["merchant"],
+                                "category": parsed["category"],
+                                "amount": parsed["amount"],
+                                "tx_type": "expense",
+                                "source": "email_alert",
+                                "notes": parsed["notes"],
+                            }
+                        )
+                        snap = build_full_snapshot(db, server_port)
+                        alert = dispatch_purchase_alert(db, imported_tx, snap["analytics"])
+                        snap["notification_logs"] = db.list_notification_logs(limit=25)
+                        return self._send_json(
+                            {"parsed": parsed, "transaction": imported_tx, "alert": alert, "snapshot": snap}
+                        )
+                    return self._send_json({"parsed": parsed})
+
+                if path == "/api/notifications/test":
+                    settings = db.get_settings()
+                    topic = str(body.get("ntfy_topic") or settings.get("ntfy_topic") or "").strip()
+                    server = str(body.get("ntfy_server") or settings.get("ntfy_server") or "https://ntfy.sh").strip()
+                    ok, err = send_ntfy_push(
+                        server,
+                        topic,
+                        title="BudgetPilot Test Alert",
+                        message="Connected! Real-time purchase alerts & daily summaries will appear on your Android phone right here.",
+                        priority="high",
+                        tags="white_check_mark,moneybag",
+                    )
+                    log = db.log_notification(
+                        channel="ntfy_android",
+                        title="BudgetPilot Test Alert",
+                        message="Android push connection test",
+                        priority="high",
+                        status="sent" if ok else "failed",
+                        error=err,
+                    )
+                    return self._send_json(
+                        {"ok": ok, "error": err, "log": log, "notification_logs": db.list_notification_logs(limit=25)}
+                    )
+
+                if path == "/api/sync/full":
+                    qs = parse_qs(urlparse(self.path).query)
+                    token = (
+                        (qs.get("token", [""])[0] or "").strip()
+                        or str(body.get("token") or "").strip()
+                        or (self.headers.get("X-BudgetPilot-Token") or "").strip()
+                    )
+                    settings = db.get_settings()
+                    expected = (settings.get("webhook_token") or "").strip()
+                    if expected and token != expected:
+                        return self._send_json({"error": "Invalid token"}, status=401)
+
+                    backed_up_tx = 0
+                    backed_up_debts = 0
+
+                    # 1. Backup Plaid settings & multi-institution items from phone if provided
+                    plaid_in = body.get("plaid")
+                    if isinstance(plaid_in, dict):
+                        plaid_updates = {}
+                        for k in (
+                            "plaid_env",
+                            "plaid_client_id",
+                            "plaid_secret",
+                            "plaid_access_token",
+                            "plaid_institution_name",
+                            "plaid_cursor",
+                        ):
+                            v = str(plaid_in.get(k) or "").strip()
+                            if v:
+                                plaid_updates[k] = v
+                        if plaid_updates:
+                            db.update_settings(plaid_updates)
+
+                    plaid_items_in = body.get("plaid_items")
+                    if isinstance(plaid_items_in, list):
+                        for item in plaid_items_in:
+                            if isinstance(item, dict) and str(item.get("access_token") or "").strip():
+                                db.upsert_plaid_item(
+                                    institution_name=str(item.get("institution_name") or "Institution"),
+                                    item_type=str(item.get("item_type") or "bank"),
+                                    access_token=str(item["access_token"]),
+                                    cursor=str(item.get("cursor") or ""),
+                                )
+
+                    investments_in = body.get("investments")
+                    if isinstance(investments_in, list):
+                        for inv in investments_in:
+                            if isinstance(inv, dict) and str(inv.get("account_name") or "").strip():
+                                db.upsert_investment(
+                                    account_name=str(inv["account_name"]),
+                                    institution_name=str(inv.get("institution_name") or ""),
+                                    account_type=str(inv.get("account_type") or "brokerage"),
+                                    balance=float(inv.get("balance", 0.0)),
+                                    cost_basis=float(inv.get("cost_basis", 0.0)),
+                                    holdings_count=int(inv.get("holdings_count", 0)),
+                                )
+
+                    # 2. Backup profile from phone if provided
+                    prof_in = body.get("profile")
+                    if isinstance(prof_in, dict) and prof_in:
+                        db.update_profile(prof_in)
+
+                    # 3. Backup budgets
+                    budgets_in = body.get("budgets")
+                    if isinstance(budgets_in, list):
+                        for b in budgets_in:
+                            if isinstance(b, dict) and b.get("category"):
+                                db.upsert_budget(
+                                    str(b["category"]),
+                                    float(b.get("monthly_limit", 0.0)),
+                                    str(b.get("kind", "discretionary")),
+                                )
+
+                    # 4. Debts: Mac server (Plaid + Nelnet CSV) is the single source of truth; do not re-import stale phone debts.
+                    backed_up_debts = 0
+
+                    # 5. Backup transactions (deduplicated)
+                    tx_in = body.get("transactions")
+                    if isinstance(tx_in, list):
+                        existing_tx = db.list_transactions(limit=2000)
+                        seen = {
+                            (
+                                str(t["date"])[:10],
+                                str(t["merchant"]).strip().lower(),
+                                round(float(t["amount"]), 2),
+                            )
+                            for t in existing_tx
+                        }
+                        for t in tx_in:
+                            if not isinstance(t, dict):
+                                continue
+                            amt = float(t.get("amount", 0.0))
+                            merch = str(t.get("merchant") or "").strip()
+                            dt = str(t.get("date") or date.today().isoformat())[:10]
+                            notes = str(t.get("notes") or "").strip()
+                            src = str(t.get("source") or "phone").strip().lower()
+                            # Never allow email alerts to pollute spending (Plaid is single source of truth)
+                            if src == "email_alert" or "email alert" in notes.lower() or "balance is" in notes.lower():
+                                continue
+                            if not merch or merch.lower() == "null" or amt <= 0:
+                                continue
+                            sig = (dt, merch.lower(), round(amt, 2))
+                            if sig in seen:
+                                continue
+                            db.add_transaction(
+                                {
+                                    "date": dt,
+                                    "merchant": merch,
+                                    "category": str(t.get("category") or "Auto"),
+                                    "amount": amt,
+                                    "tx_type": str(t.get("tx_type") or "expense"),
+                                    "source": str(t.get("source") or "phone"),
+                                    "notes": notes,
+                                }
+                            )
+                            seen.add(sig)
+                            backed_up_tx += 1
+
+                    # 5b. Sync AI Coach chat_messages (two-way, deduplicated)
+                    chat_in = body.get("chat_messages")
+                    if isinstance(chat_in, list):
+                        existing_chat = db.list_chat_messages(limit=200)
+                        seen_chat = {
+                            (str(m["role"]).strip().lower(), str(m["content"]).strip())
+                            for m in existing_chat
+                        }
+                        for m in chat_in:
+                            if not isinstance(m, dict):
+                                continue
+                            role = str(m.get("role") or "").strip().lower()
+                            content = str(m.get("content") or "").strip()
+                            if role not in ("user", "assistant") or not content:
+                                continue
+                            sig = (role, content)
+                            if sig in seen_chat:
+                                continue
+                            db.add_chat_message(role, content, str(m.get("model") or "synced"))
+                            seen_chat.add(sig)
+
+                    # 6. Optionally pull fresh Plaid data on the server across ALL linked institutions
+                    plaid_res = {"ok": False, "added": 0, "accounts_synced": 0, "investments_synced": 0}
+                    if body.get("sync_plaid", True):
+                        if db.list_plaid_items():
+                            plaid_res = sync_plaid_to_server_db(db)
+
+                    # 7. Return canonical server state (last 35 days of tx to keep phone lightweight)
+                    cutoff = (date.today() - timedelta(days=35)).isoformat()
+                    recent_tx = [
+                        t for t in db.list_transactions(limit=500) if str(t.get("date", "")) >= cutoff
+                    ]
+                    return self._send_json(
+                        {
+                            "ok": True,
+                            "latest_cdc_seq": db.latest_cdc_seq(),
+                            "profile": db.get_profile(),
+                            "budgets": db.list_budgets(),
+                            "debts": db.list_debts(),
+                            "investments": db.list_investments(),
+                            "transactions": recent_tx,
+                            "chat_messages": db.list_chat_messages(limit=80),
+                            "summary": {
+                                "backed_up_tx": backed_up_tx,
+                                "backed_up_debts": backed_up_debts,
+                                "plaid_added": int(plaid_res.get("added", 0)) if plaid_res.get("ok") else 0,
+                                "plaid_ok": bool(plaid_res.get("ok", False)),
+                                "synced_at": datetime.now().strftime("%H:%M:%S"),
+                            },
+                        }
+                    )
+
+                if path == "/api/data/reset-demo":
+                    db.reset_to_demo()
+                    return self._send_json(build_full_snapshot(db, server_port))
+
+                if path == "/api/data/clear-demo":
+                    db.wipe_demo_for_fresh_start()
+                    return self._send_json(build_full_snapshot(db, server_port))
+
+                return self._send_json({"error": f"Unknown endpoint: {path}"}, status=404)
+
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                return self._send_json({"error": f"Server error: {exc}"}, status=500)
+
+        def do_PUT(self) -> None:
+            path = urlparse(self.path).path
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                return self._send_json({"error": f"Invalid JSON: {exc}"}, status=400)
+
+            m = re.match(r"^/api/debts/(\d+)$", path)
+            if m:
+                debt_id = int(m.group(1))
+                updated = db.update_debt(debt_id, body)
+                if not updated:
+                    return self._send_json({"error": "Debt not found"}, status=404)
+                return self._send_json({"debt": updated, "snapshot": build_full_snapshot(db, server_port)})
+
+            return self._send_json({"error": f"Unknown PUT endpoint: {path}"}, status=404)
+
+        def do_DELETE(self) -> None:
+            path = urlparse(self.path).path
+            m_debt = re.match(r"^/api/debts/(\d+)$", path)
+            if m_debt:
+                ok = db.delete_debt(int(m_debt.group(1)))
+                return self._send_json({"deleted": ok, "snapshot": build_full_snapshot(db, server_port)})
+
+            m_tx = re.match(r"^/api/transactions/(\d+)$", path)
+            if m_tx:
+                ok = db.delete_transaction(int(m_tx.group(1)))
+                return self._send_json({"deleted": ok, "snapshot": build_full_snapshot(db, server_port)})
+
+            if path == "/api/chat":
+                db.clear_chat()
+                return self._send_json({"cleared": True, "messages": []})
+
+            return self._send_json({"error": f"Unknown DELETE endpoint: {path}"}, status=404)
+
+    return BudgetPilotHandler
+
+
+def main() -> None:
+    load_dotenv(os.path.join(BASE_DIR, ".env"))
+    parser = argparse.ArgumentParser(description="Run BudgetPilot local web app")
+    parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")))
+    parser.add_argument("--db", default=os.environ.get("DB_PATH", DEFAULT_DB_PATH))
+    args = parser.parse_args()
+
+    db = FinanceDB(args.db)
+    scheduler = DailySummaryScheduler(db, args.port)
+    scheduler.start()
+    email_scheduler = EmailSyncScheduler(db, args.port)
+    email_scheduler.start()
+    plaid_scheduler = PlaidSyncScheduler(db)
+    plaid_scheduler.start()
+
+    handler_cls = make_handler(db, args.port)
+    server = ThreadingHTTPServer((args.host, args.port), handler_cls)
+    lan_ip = detect_lan_ip()
+
+    print("=" * 60)
+    print("Daikoku is running!")
+    print(f"  Mac browser:     http://127.0.0.1:{args.port}")
+    if lan_ip != "127.0.0.1":
+        print(f"  Android (Wi-Fi): http://{lan_ip}:{args.port}")
+    print(f"  SQLite database: {args.db}")
+    print("=" * 60)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down BudgetPilot...")
+    finally:
+        scheduler.stop()
+        email_scheduler.stop()
+        plaid_scheduler.stop()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

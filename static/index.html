@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0b0c0f" />
+  <title>Daikoku</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/styles.css?v=20261206c" />
+</head>
+<body>
+  <div class="rm-shell">
+    <!-- Simplified 4-Tab Dark Sidebar -->
+    <aside class="rm-sidebar">
+      <div class="rm-brand-row">
+        <div class="rm-brand" data-nav="home">
+          <div class="rm-logo">D</div>
+          <div>
+            <div class="rm-brand-name">Daikoku</div>
+            <div class="rm-brand-sub">Finance OS</div>
+          </div>
+        </div>
+        <div class="rm-icon-actions">
+          <button class="rm-icon-btn" id="btn-sync-top" title="Sync Plaid Now">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+              <path d="M3 3v5h5"/>
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
+              <path d="M16 16h5v5"/>
+            </svg>
+          </button>
+          <button class="rm-icon-btn" data-nav="settings" title="Settings">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <nav class="rm-nav" id="rm-nav">
+        <button class="rm-nav-item active" data-nav="home">
+          <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>Home</span>
+        </button>
+        <button class="rm-nav-item" data-nav="spend">
+          <svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/></svg>
+          <span>Spend</span>
+        </button>
+        <button class="rm-nav-item" data-nav="forecast">
+          <svg viewBox="0 0 24 24"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+          <span>Forecast</span>
+        </button>
+        <button class="rm-nav-item" data-nav="agent">
+          <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>Agent</span>
+          <span class="rm-nav-pill">AI</span>
+        </button>
+      </nav>
+
+      <div class="rm-sidebar-footer">
+        <button class="rm-footer-btn" id="btn-export-json">
+          <span>Export backup (JSON)</span>
+        </button>
+        <div class="rm-status-foot">Plaid + Nelnet • Live CDC</div>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <main class="rm-main">
+      <header class="rm-topbar">
+        <h1 class="rm-page-title" id="topbar-title">Good afternoon, Justin</h1>
+        <div class="rm-topbar-center" id="topbar-center"></div>
+        <div class="rm-topbar-right" id="topbar-right"></div>
+      </header>
+
+      <section class="rm-stage" id="stage">
+        <div class="rm-card">
+          <p class="rm-muted">Loading your live financial data…</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="rm-toast" id="rm-toast"></div>
+  <script src="/app.js?v=20261206c"></script>
+</body>
+</html>
