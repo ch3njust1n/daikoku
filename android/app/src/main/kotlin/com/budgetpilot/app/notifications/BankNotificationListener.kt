@@ -8,6 +8,9 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import com.budgetpilot.app.data.BudgetPilotDbHelper
 import com.budgetpilot.app.data.TransactionItem
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.time.LocalDate
 
 class BankNotificationListener : NotificationListenerService() {
@@ -68,21 +71,27 @@ class BankNotificationListener : NotificationListenerService() {
 
         when (parsed) {
             is ParsedCardAlert.Purchase -> {
-                val tx = db.addTransaction(
-                    TransactionItem(
-                        date = parsed.date.ifBlank { LocalDate.now().toString() },
-                        merchant = parsed.merchant,
-                        category = parsed.category,
-                        amount = parsed.amount,
-                        txType = "expense",
-                        source = "notification",
-                        notes = parsed.notes,
+                val txDate = parsed.date.ifBlank { LocalDate.now().toString() }.take(10)
+                if (!db.hasSimilarTransaction(txDate, parsed.amount, windowDays = 2)) {
+                    val tx = db.addTransaction(
+                        TransactionItem(
+                            date = txDate,
+                            merchant = parsed.merchant,
+                            category = parsed.category,
+                            amount = parsed.amount,
+                            txType = "expense",
+                            source = "live_alert",
+                            notes = parsed.notes,
+                        )
                     )
-                )
-                db.markAlertProcessed(dedupKey, "purchase", "$${tx.amount} at ${tx.merchant}")
-                val snap = db.buildSnapshot()
-                LocalAlertNotifier.notifyForPurchase(applicationContext, db, tx, snap.analytics)
-                com.budgetpilot.app.widget.DailySpendWidgetProvider.updateAll(applicationContext)
+                    db.markAlertProcessed(dedupKey, "purchase", "$${tx.amount} at ${tx.merchant}")
+                    val snap = db.buildSnapshot()
+                    LocalAlertNotifier.notifyForPurchase(applicationContext, db, tx, snap.analytics)
+                    com.budgetpilot.app.widget.DailySpendWidgetProvider.updateAll(applicationContext)
+                    forwardLivePurchaseToServer(db, tx)
+                } else {
+                    db.markAlertProcessed(dedupKey, "purchase_dedup", "$${parsed.amount} at ${parsed.merchant}")
+                }
             }
             is ParsedCardAlert.BalanceUpdate -> {
                 var matchedName: String? = null
@@ -102,5 +111,38 @@ class BankNotificationListener : NotificationListenerService() {
                 db.logAlert("Card Balance Alert Detected", msg, "default", "notification")
             }
         }
+    }
+
+    private fun forwardLivePurchaseToServer(db: BudgetPilotDbHelper, tx: TransactionItem) {
+        val s = db.getSettings()
+        val baseUrl = s.cdcServerUrl.trim().trimEnd('/')
+        if (baseUrl.isBlank()) return
+        Thread {
+            runCatching {
+                val conn = (URL("$baseUrl/api/transactions").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 6_000
+                    readTimeout = 8_000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    if (s.cdcToken.isNotBlank()) setRequestProperty("X-Webhook-Token", s.cdcToken.trim())
+                }
+                try {
+                    val payload = JSONObject()
+                        .put("date", tx.date)
+                        .put("merchant", tx.merchant)
+                        .put("category", tx.category)
+                        .put("amount", tx.amount)
+                        .put("tx_type", tx.txType)
+                        .put("source", "live_alert")
+                        .put("notes", tx.notes)
+                        .toString()
+                    conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                    conn.responseCode
+                } finally {
+                    conn.disconnect()
+                }
+            }
+        }.start()
     }
 }

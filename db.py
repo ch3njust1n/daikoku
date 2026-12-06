@@ -6,7 +6,7 @@ import os
 import random
 import secrets
 import sqlite3
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 
 DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "finance.db")
@@ -763,6 +763,78 @@ class FinanceDB:
             )
             row = conn.execute("SELECT * FROM transactions WHERE id = ?", (cur.lastrowid,)).fetchone()
             return dict(row)
+
+    def has_similar_transaction(
+        self,
+        tx_date: str,
+        amount: float,
+        window_days: int = 3,
+        sources: Optional[Tuple[str, ...]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Find an existing transaction with the same amount within ±window_days."""
+        dt = date.fromisoformat(str(tx_date)[:10])
+        lo = (dt - timedelta(days=window_days)).isoformat()
+        hi = (dt + timedelta(days=window_days)).isoformat()
+        amt = round(abs(float(amount)), 2)
+        with self._connect() as conn:
+            if sources:
+                placeholders = ",".join("?" for _ in sources)
+                row = conn.execute(
+                    f"""
+                    SELECT * FROM transactions
+                    WHERE date >= ? AND date <= ?
+                      AND ABS(amount - ?) < 0.01
+                      AND LOWER(source) IN ({placeholders})
+                    ORDER BY ABS(julianday(date) - julianday(?)) ASC, id DESC
+                    LIMIT 1
+                    """,
+                    (lo, hi, amt, *[s.lower() for s in sources], dt.isoformat()),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT * FROM transactions
+                    WHERE date >= ? AND date <= ?
+                      AND ABS(amount - ?) < 0.01
+                    ORDER BY ABS(julianday(date) - julianday(?)) ASC, id DESC
+                    LIMIT 1
+                    """,
+                    (lo, hi, amt, dt.isoformat()),
+                ).fetchone()
+            return dict(row) if row else None
+
+    def reconcile_or_add_plaid_transaction(self, data: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+        """Reconcile a settled Plaid tx against any temporary live/email alert row, or insert fresh.
+
+        Returns (tx_row, was_reconciled_from_alert).
+        """
+        tx_date = str(data.get("date") or date.today().isoformat())[:10]
+        amt = round(abs(float(data.get("amount") or 0.0)), 2)
+        merchant = str(data.get("merchant") or "Purchase").strip()[:80]
+        category = str(data.get("category") or "Auto").strip()
+        if not category or category == "Auto":
+            category = infer_category(merchant)
+        notes = str(data.get("notes") or "Plaid").strip()
+
+        # 1. If a temporary alert row matches this amount within ±4 days, upgrade it in-place to Plaid!
+        temp = self.has_similar_transaction(
+            tx_date, amt, window_days=4, sources=("live_alert", "email_alert", "notification")
+        )
+        if temp:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE transactions
+                    SET date = ?, merchant = ?, category = ?, source = 'plaid', notes = ?
+                    WHERE id = ?
+                    """,
+                    (tx_date, merchant, category, notes, int(temp["id"])),
+                )
+                row = conn.execute("SELECT * FROM transactions WHERE id = ?", (int(temp["id"]),)).fetchone()
+                return dict(row), True
+
+        # 2. Otherwise insert fresh Plaid transaction
+        return self.add_transaction({**data, "date": tx_date, "merchant": merchant, "category": category, "amount": amt, "source": "plaid", "notes": notes}), False
 
     def update_transaction(self, tx_id: int, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         allowed = {"date", "merchant", "category", "amount", "tx_type", "notes"}

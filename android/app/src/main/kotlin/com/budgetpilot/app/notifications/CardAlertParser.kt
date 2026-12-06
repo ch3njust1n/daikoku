@@ -43,12 +43,30 @@ object CardAlertParser {
         "account balance",
         "statement balance",
         "statement is ready",
+        "statement ready",
         "balance is $",
+        "balance is ",
+        "your balance",
         "balance as of",
         "credit card balance",
         "payment due",
         "minimum payment",
         "available credit",
+        "credit limit",
+        "account summary",
+    )
+
+    private val nonPurchaseKeywords = listOf(
+        "payment received",
+        "payment posted",
+        "thank you for your payment",
+        "autopay",
+        "direct deposit",
+        "refund",
+        "credit of $",
+        "transfer",
+        "wire ",
+        "withdrawal",
     )
 
     private val merchantPatterns = listOf(
@@ -101,10 +119,11 @@ object CardAlertParser {
 
         val isBalanceSubject = balanceKeywords.any { it in subjLower } || "balance" in subjLower
         val isBalanceBody = balanceKeywords.any { it in lower }
+        val isNonPurchase = nonPurchaseKeywords.any { it in lower }
         val isExplicitPurchase = purchasePatterns.any { it.containsMatchIn(combined) }
 
-        // Balance/statement alerts ALWAYS map to BalanceUpdate (never double-counted as spending!)
-        if (isBalanceSubject || (isBalanceBody && !isExplicitPurchase)) {
+        // Balance/statement alerts NEVER count as spending!
+        if (isBalanceSubject || isBalanceBody) {
             return ParsedCardAlert.BalanceUpdate(
                 balance = amount,
                 cardLast4 = last4,
@@ -112,6 +131,7 @@ object CardAlertParser {
                 summary = subj.ifBlank { txt.take(100) },
             )
         }
+        if (isNonPurchase) return null
 
         if (isExplicitPurchase) {
             var merchant = "Card Purchase"

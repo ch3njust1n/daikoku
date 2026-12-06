@@ -40,12 +40,30 @@ BALANCE_KEYWORDS = (
     "account balance",
     "statement balance",
     "statement is ready",
+    "statement ready",
     "balance is $",
+    "balance is ",
+    "your balance",
     "balance as of",
     "credit card balance",
     "payment due",
     "minimum payment",
     "available credit",
+    "credit limit",
+    "account summary",
+)
+
+NON_PURCHASE_KEYWORDS = (
+    "payment received",
+    "payment posted",
+    "thank you for your payment",
+    "autopay",
+    "direct deposit",
+    "refund",
+    "credit of $",
+    "transfer",
+    "wire ",
+    "withdrawal",
 )
 
 MERCHANT_RES = [
@@ -144,10 +162,11 @@ def parse_card_alert_email(
     subj_lower = subj.lower()
     is_balance_subject = any(kw in subj_lower for kw in BALANCE_KEYWORDS) or "balance" in subj_lower
     is_balance_body = any(kw in lower for kw in BALANCE_KEYWORDS)
+    is_non_purchase = any(kw in lower for kw in NON_PURCHASE_KEYWORDS)
     is_explicit_purchase = any(pat.search(combined) for pat in PURCHASE_PATTERNS)
 
-    # 1. Daily balance / statement emails ALWAYS map to balance updates (never double-counted as spending)
-    if is_balance_subject or (is_balance_body and not is_explicit_purchase):
+    # 1. Daily balance / statement emails NEVER count as spending
+    if is_balance_subject or is_balance_body:
         return {
             "kind": "balance",
             "date": tx_date,
@@ -156,6 +175,9 @@ def parse_card_alert_email(
             "sender": sender,
             "subject": subj[:140],
         }
+
+    if is_non_purchase:
+        return None
 
     # 2. Explicit purchase / swipe alert emails map to spending transactions
     if is_explicit_purchase:
@@ -273,6 +295,16 @@ def sync_imap_mailbox(
                 continue
 
             if parsed["kind"] == "transaction":
+                # Skip if Plaid or another live alert already recorded this exact amount within ±3 days
+                if db.has_similar_transaction(parsed["date"], parsed["amount"], window_days=3):
+                    db.mark_email_processed(
+                        raw_mid,
+                        subject=subject[:180],
+                        sender=sender[:120],
+                        kind="dedup_skipped",
+                        parsed_summary=f"Already tracked ${parsed['amount']:.2f} at {parsed['merchant']}",
+                    )
+                    continue
                 tx = db.add_transaction(
                     {
                         "date": parsed["date"],

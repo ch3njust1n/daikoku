@@ -590,6 +590,23 @@ def make_handler(db: FinanceDB, server_port: int):
                     return self._send_json({"budget": updated, "snapshot": build_full_snapshot(db, server_port)})
 
                 if path == "/api/transactions":
+                    src = str(body.get("source") or "manual").strip().lower()
+                    notes_l = str(body.get("notes") or "").lower()
+                    # Block balance/statement notifications from ever polluting transactions
+                    if any(bad in notes_l for bad in ("balance is", "statement balance", "available credit", "payment received")):
+                        return self._send_json({"skipped": True, "reason": "Non-purchase balance alert"}, status=200)
+                    # Deduplicate live/email purchase alerts against Plaid or earlier alerts (±2 days, same amount)
+                    if src in ("live_alert", "email_alert", "notification"):
+                        existing_match = db.has_similar_transaction(
+                            str(body.get("date") or date.today().isoformat())[:10],
+                            float(body.get("amount") or 0.0),
+                            window_days=2,
+                        )
+                        if existing_match:
+                            return self._send_json(
+                                {"transaction": existing_match, "deduplicated": True, "snapshot": build_full_snapshot(db, server_port)},
+                                status=200,
+                            )
                     tx = db.add_transaction(body)
                     snapshot = build_full_snapshot(db, server_port)
                     alert = dispatch_purchase_alert(db, tx, snapshot["analytics"])
@@ -1042,10 +1059,13 @@ def make_handler(db: FinanceDB, server_port: int):
                             dt = str(t.get("date") or date.today().isoformat())[:10]
                             notes = str(t.get("notes") or "").strip()
                             src = str(t.get("source") or "phone").strip().lower()
-                            # Never allow email alerts to pollute spending (Plaid is single source of truth)
-                            if src == "email_alert" or "email alert" in notes.lower() or "balance is" in notes.lower():
+                            # Block balance/statement alerts from ever polluting spending (legitimate purchase alerts reconcile with Plaid)
+                            notes_l = notes.lower()
+                            if any(bad in notes_l for bad in ("balance is", "statement balance", "available credit", "payment received")):
                                 continue
                             if not merch or merch.lower() == "null" or amt <= 0:
+                                continue
+                            if src in ("live_alert", "email_alert", "notification") and db.has_similar_transaction(dt, amt, window_days=2):
                                 continue
                             sig = (dt, merch.lower(), round(amt, 2))
                             if sig in seen:

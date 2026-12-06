@@ -326,7 +326,7 @@ def _sync_single_item(
                 pfc = (tx.get("personal_finance_category") or {}).get("primary") or ""
                 cat = _map_category(pfc, merchant)
                 tx_date = (tx.get("date") or date.today().isoformat())[:10]
-                db.add_transaction(
+                _, reconciled = db.reconcile_or_add_plaid_transaction(
                     {
                         "date": tx_date,
                         "merchant": merchant,
@@ -338,7 +338,13 @@ def _sync_single_item(
                     }
                 )
                 if tx_id:
-                    db.mark_email_processed(dedup, merchant, "plaid", "transaction", f"${amt:.2f} {cat}")
+                    db.mark_email_processed(
+                        dedup,
+                        merchant,
+                        "plaid",
+                        "reconciled" if reconciled else "transaction",
+                        f"${amt:.2f} {cat}",
+                    )
                 added_count += 1
 
             cursor = tx_resp.get("next_cursor") or cursor

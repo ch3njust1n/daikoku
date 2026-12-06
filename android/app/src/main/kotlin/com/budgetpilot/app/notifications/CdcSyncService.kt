@@ -259,30 +259,32 @@ class CdcSyncService : Service() {
         val payload = runCatching { JSONObject(ev.optString("payload_json", "{}")) }.getOrNull() ?: JSONObject()
 
         when (table) {
-            "transactions" -> if (op == "INSERT") {
+            "transactions" -> if (op == "INSERT" || op == "UPDATE") {
                 val txDate = payload.optString("date", LocalDate.now().toString()).take(10)
                 val rawMerchant = payload.optString("merchant", "Purchase").trim()
                 val merchant = if (rawMerchant.equals("null", ignoreCase = true) || rawMerchant.isBlank()) "Chase Interest / Fee" else rawMerchant
                 val amt = payload.optDouble("amount", 0.0)
-                val txSrc = payload.optString("source", "").trim()
+                val txSrc = payload.optString("source", "server_cdc").trim()
                 val txNotes = payload.optString("notes", "Synced via CDC #$seq")
-                val isEmailNoise = txSrc.equals("email_alert", ignoreCase = true) ||
-                    txNotes.contains("email alert", ignoreCase = true) ||
-                    txNotes.contains("balance is", ignoreCase = true)
-                if (!isEmailNoise && amt > 0.0 && !db.hasTransaction(txDate, merchant, amt)) {
-                    val tx = db.addTransaction(
-                        TransactionItem(
-                            date = txDate,
-                            merchant = merchant,
-                            category = payload.optString("category", "Auto"),
-                            amount = amt,
-                            txType = payload.optString("tx_type", "expense"),
-                            source = "server_cdc",
-                            notes = txNotes,
-                        )
+                val notesL = txNotes.lowercase()
+                val isNonPurchaseNoise = "balance is" in notesL ||
+                    "statement balance" in notesL ||
+                    "available credit" in notesL ||
+                    "payment received" in notesL
+                if (!isNonPurchaseNoise && amt > 0.0) {
+                    val tx = db.reconcileOrInsertServerTransaction(
+                        txDate = txDate,
+                        merchant = merchant,
+                        category = payload.optString("category", "Auto"),
+                        amount = amt,
+                        txType = payload.optString("tx_type", "expense"),
+                        source = txSrc.ifBlank { "server_cdc" },
+                        notes = txNotes,
                     )
-                    val snap = db.buildSnapshot()
-                    LocalAlertNotifier.notifyForPurchase(applicationContext, db, tx, snap.analytics)
+                    if (tx != null && op == "INSERT") {
+                        val snap = db.buildSnapshot()
+                        LocalAlertNotifier.notifyForPurchase(applicationContext, db, tx, snap.analytics)
+                    }
                 }
             }
             "debts" -> when (op) {

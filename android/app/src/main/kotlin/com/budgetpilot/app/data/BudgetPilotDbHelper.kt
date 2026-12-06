@@ -546,6 +546,71 @@ class BudgetPilotDbHelper(context: Context) :
         }
     }
 
+    fun hasSimilarTransaction(dateStr: String, amount: Double, windowDays: Int = 3): Boolean {
+        val dt = runCatching { LocalDate.parse(dateStr.take(10)) }.getOrElse { LocalDate.now() }
+        val lo = dt.minusDays(windowDays.toLong()).toString()
+        val hi = dt.plusDays(windowDays.toLong()).toString()
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM transactions WHERE date >= ? AND date <= ? AND ABS(amount - ?) < 0.01 LIMIT 1",
+            arrayOf(lo, hi, kotlin.math.abs(amount).toString()),
+        ).use { c ->
+            return c.moveToFirst()
+        }
+    }
+
+    fun reconcileOrInsertServerTransaction(
+        txDate: String,
+        merchant: String,
+        category: String,
+        amount: Double,
+        txType: String,
+        source: String,
+        notes: String,
+    ): TransactionItem? {
+        val dt = runCatching { LocalDate.parse(txDate.take(10)) }.getOrElse { LocalDate.now() }
+        val lo = dt.minusDays(4).toString()
+        val hi = dt.plusDays(4).toString()
+        val absAmt = kotlin.math.abs(amount)
+        // If a temporary alert row matches this settled Plaid amount within ±4 days, upgrade it in-place
+        val existingAlertId = readableDatabase.rawQuery(
+            """
+            SELECT id FROM transactions
+            WHERE date >= ? AND date <= ? AND ABS(amount - ?) < 0.01
+              AND LOWER(source) IN ('live_alert', 'email_alert', 'notification')
+            ORDER BY id DESC LIMIT 1
+            """.trimIndent(),
+            arrayOf(lo, hi, absAmt.toString()),
+        ).use { c -> if (c.moveToFirst()) c.getLong(0) else null }
+
+        if (existingAlertId != null) {
+            writableDatabase.update(
+                "transactions",
+                ContentValues().apply {
+                    put("date", dt.toString())
+                    put("merchant", merchant)
+                    put("category", category)
+                    put("source", source)
+                    put("notes", notes)
+                },
+                "id = ?",
+                arrayOf(existingAlertId.toString()),
+            )
+            return TransactionItem(existingAlertId, dt.toString(), merchant, category, absAmt, txType, source, notes)
+        }
+        if (hasSimilarTransaction(dt.toString(), absAmt, windowDays = 2)) return null
+        return addTransaction(
+            TransactionItem(
+                date = dt.toString(),
+                merchant = merchant,
+                category = category,
+                amount = absAmt,
+                txType = txType,
+                source = source,
+                notes = notes,
+            )
+        )
+    }
+
     fun updateTransaction(id: Long, merchant: String, category: String) {
         val cv = ContentValues().apply {
             if (merchant.isNotBlank()) put("merchant", merchant.trim())
@@ -1064,7 +1129,8 @@ class BudgetPilotDbHelper(context: Context) :
                     val amount = t.optDouble("amount", 0.0)
                     val notes = t.optString("notes", "").trim()
                     val src = t.optString("source", "server").trim()
-                    if (src.equals("email_alert", ignoreCase = true) || "balance is" in notes.lowercase()) continue
+                    val notesL = notes.lowercase()
+                    if ("balance is" in notesL || "statement balance" in notesL || "available credit" in notesL || "payment received" in notesL) continue
                     if (dt.isBlank() || amount <= 0.0) continue
                     val cat = t.optString("category", "Auto").let {
                         if (it.isBlank() || it == "Auto") CardAlertParser.inferCategory(merchant) else it
