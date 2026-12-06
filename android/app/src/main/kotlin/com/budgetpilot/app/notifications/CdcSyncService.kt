@@ -211,7 +211,7 @@ class CdcSyncService : Service() {
                             line.isBlank() -> {
                                 if (dataBuf.isNotEmpty()) {
                                     when (currentEvent) {
-                                        "cdc" -> applyCdcEvent(db, dataBuf.toString())
+                                        "cdc" -> applyCdcEvent(db, dataBuf.toString(), base)
                                         "typing", "ready" -> {
                                             val obj = runCatching { JSONObject(dataBuf.toString()) }.getOrNull()
                                             if (obj != null && obj.has("typing")) {
@@ -246,7 +246,7 @@ class CdcSyncService : Service() {
         }
     }
 
-    private fun applyCdcEvent(db: BudgetPilotDbHelper, rawJson: String) {
+    private fun applyCdcEvent(db: BudgetPilotDbHelper, rawJson: String, baseUrl: String) {
         val ev = runCatching { JSONObject(rawJson) }.getOrNull() ?: return
         val seq = ev.optLong("seq", 0L)
         if (seq <= 0L) return
@@ -314,12 +314,7 @@ class CdcSyncService : Service() {
             }
             "chat_messages" -> when (op) {
                 "INSERT" -> {
-                    db.addSyncedChatMessage(
-                        role = payload.optString("role", ""),
-                        content = payload.optString("content", ""),
-                        model = payload.optString("model", "synced"),
-                        createdAt = payload.optString("created_at", ""),
-                    )
+                    reconcileChatFromServer(db, baseUrl)
                 }
                 "CLEAR" -> {
                     db.clearChat()

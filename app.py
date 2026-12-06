@@ -1064,26 +1064,8 @@ def make_handler(db: FinanceDB, server_port: int):
                             seen.add(sig)
                             backed_up_tx += 1
 
-                    # 5b. Sync AI Coach chat_messages (two-way, deduplicated)
-                    chat_in = body.get("chat_messages")
-                    if isinstance(chat_in, list):
-                        existing_chat = db.list_chat_messages(limit=200)
-                        seen_chat = {
-                            (str(m["role"]).strip().lower(), str(m["content"]).strip())
-                            for m in existing_chat
-                        }
-                        for m in chat_in:
-                            if not isinstance(m, dict):
-                                continue
-                            role = str(m.get("role") or "").strip().lower()
-                            content = str(m.get("content") or "").strip()
-                            if role not in ("user", "assistant") or not content:
-                                continue
-                            sig = (role, content)
-                            if sig in seen_chat:
-                                continue
-                            db.add_chat_message(role, content, str(m.get("model") or "synced"))
-                            seen_chat.add(sig)
+                    # 5b. Chat messages: Mac server is the canonical single source of truth
+                    # (all Desktop & Mobile chats route through POST /api/chat and stream via SSE).
 
                     # 6. Optionally pull fresh Plaid data on the server across ALL linked institutions
                     plaid_res = {"ok": False, "added": 0, "accounts_synced": 0, "investments_synced": 0}

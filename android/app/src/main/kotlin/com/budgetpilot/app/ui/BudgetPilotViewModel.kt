@@ -655,18 +655,21 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                                 if (resp.has("pending_actions")) {
                                     _pendingActions.value = parsePendingActions(resp.optJSONArray("pending_actions"))
                                 }
-                                if (replyText.isNotBlank()) {
-                                    if (!db.hasChatMessage("assistant", replyText)) {
-                                        db.addChatMessage(
-                                            role = "assistant",
-                                            content = replyText,
-                                            model = modelUsed,
-                                        )
-                                    }
+                                val serverMsgs = resp.optJSONArray("messages")
+                                if (serverMsgs != null) {
+                                    db.syncChatMessagesFromServer(serverMsgs)
+                                } else if (replyText.isNotBlank()) {
+                                    db.addChatMessage(
+                                        role = "assistant",
+                                        content = replyText,
+                                        model = modelUsed,
+                                    )
+                                }
+                                if (replyText.isNotBlank() || serverMsgs != null) {
                                     val updated = db.buildSnapshot()
                                     _snapshot.value = updated
                                     _rentPreview.value = updated.rent
-                                    if (autoSpeak) {
+                                    if (autoSpeak && replyText.isNotBlank()) {
                                         _lastAssistantSpeech.value = System.currentTimeMillis() to replyText
                                     }
                                     handledByServer = true

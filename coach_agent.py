@@ -463,9 +463,16 @@ def run_coach_agent(
     for msg in chat_history[-12:]:
         role = "model" if msg.get("role") == "assistant" else "user"
         txt = str(msg.get("content") or "").strip()
-        if txt:
+        if not txt:
+            continue
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].append({"text": txt})
+        else:
             contents.append({"role": role, "parts": [{"text": txt}]})
-    contents.append({"role": "user", "parts": [{"text": user_message}]})
+    if contents and contents[-1]["role"] == "user":
+        contents[-1]["parts"].append({"text": user_message})
+    else:
+        contents.append({"role": "user", "parts": [{"text": user_message}]})
 
     tool_steps: List[Dict[str, Any]] = []
     visualizations: List[Dict[str, Any]] = []

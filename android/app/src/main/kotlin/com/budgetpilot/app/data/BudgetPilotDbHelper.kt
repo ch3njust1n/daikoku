@@ -671,20 +671,32 @@ class BudgetPilotDbHelper(context: Context) :
     }
 
     fun syncChatMessagesFromServer(chatArr: JSONArray): Int {
-        var added = 0
-        for (i in 0 until chatArr.length()) {
-            val m = chatArr.optJSONObject(i) ?: continue
-            if (addSyncedChatMessage(
-                    role = m.optString("role"),
-                    content = m.optString("content"),
-                    model = m.optString("model", "synced"),
-                    createdAt = m.optString("created_at", ""),
-                )
-            ) {
-                added++
+        // Mirror Mac server's canonical chat thread 1:1 so Desktop & Mobile stay bit-for-bit identical
+        val db = writableDatabase
+        var count = 0
+        db.beginTransaction()
+        try {
+            db.delete("chat_messages", null, null)
+            for (i in 0 until chatArr.length()) {
+                val m = chatArr.optJSONObject(i) ?: continue
+                val role = m.optString("role").trim().lowercase()
+                val content = m.optString("content").trim()
+                if (role !in listOf("user", "assistant") || content.isBlank()) continue
+                db.insert("chat_messages", null, ContentValues().apply {
+                    put("role", role)
+                    put("content", content)
+                    put("model", m.optString("model", "synced"))
+                    put("created_at", m.optString("created_at", "").ifBlank { nowTs() })
+                    put("widget_json", "")
+                    put("actions_applied", "")
+                })
+                count++
             }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
-        return added
+        return count
     }
 
     fun clearChat() {
@@ -1091,18 +1103,12 @@ class BudgetPilotDbHelper(context: Context) :
             }
 
             if (chatArr != null) {
-                val existingChat = mutableSetOf<Pair<String, String>>()
-                db.rawQuery("SELECT role, content FROM chat_messages", null).use { c ->
-                    while (c.moveToNext()) {
-                        existingChat += c.getString(0).trim().lowercase() to c.getString(1).trim()
-                    }
-                }
+                db.delete("chat_messages", null, null)
                 for (i in 0 until chatArr.length()) {
                     val m = chatArr.optJSONObject(i) ?: continue
                     val role = m.optString("role").trim().lowercase()
                     val content = m.optString("content").trim()
                     if (role !in listOf("user", "assistant") || content.isBlank()) continue
-                    if ((role to content) in existingChat) continue
                     db.insert(
                         "chat_messages",
                         null,
@@ -1115,7 +1121,6 @@ class BudgetPilotDbHelper(context: Context) :
                             put("actions_applied", "")
                         },
                     )
-                    existingChat += role to content
                 }
             }
 
