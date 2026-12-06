@@ -1,9 +1,17 @@
 {
-  "name": "Daikoku — Personal Finance & Debt Copilot",
+  "name": "Daikoku — Personal Finance OS",
   "short_name": "Daikoku",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0b111e",
-  "theme_color": "#10b981",
-  "description": "After-tax paycheck estimator, rent affordability simulator, debt avalanche optimizer, real-time spending regression, Gemini AI voice coach, and Android purchase alerts."
+  "background_color": "#0b0c10",
+  "theme_color": "#6b8aff",
+  "icons": [
+    {
+      "src": "/daikoku-icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "description": "Personal finance OS with Plaid sync, Gaussian Process debt & wealth forecasting, and a synced Gemini AI financial agent."
 }
