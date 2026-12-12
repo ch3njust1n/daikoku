@@ -173,7 +173,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         syncPermissionFlags()
-        budgetVm.refresh()
+        com.budgetpilot.app.notifications.CdcSyncService.ensureRunning(this)
+        budgetVm.onAppResumed()
     }
 
     override fun onDestroy() {

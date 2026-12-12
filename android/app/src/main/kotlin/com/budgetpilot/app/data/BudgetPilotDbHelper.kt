@@ -20,7 +20,7 @@ class BudgetPilotDbHelper(context: Context) :
 
     companion object {
         private const val DB_NAME = "budgetpilot.db"
-        private const val DB_VERSION = 7
+        private const val DB_VERSION = 8
         private val TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
 
         @Volatile
@@ -285,6 +285,18 @@ class BudgetPilotDbHelper(context: Context) :
                 """.trimIndent()
             )
             db.delete("daily_summaries", null, null)
+        }
+        if (oldVersion < 8) {
+            // Move Daikoku server off colliding port 8765 to dedicated persistent port 8790
+            db.execSQL(
+                "UPDATE settings SET value = REPLACE(value, ':8765', ':8790') WHERE key = 'cdc_server_url' AND value LIKE '%:8765%'"
+            )
+            db.execSQL(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES ('cdc_server_url', '${ServerClient.DEFAULT_MAGIC_DNS_URL}')"
+            )
+            db.execSQL(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('cdc_enabled', '1')"
+            )
         }
     }
 
@@ -850,8 +862,8 @@ class BudgetPilotDbHelper(context: Context) :
             plaidLinkToken = map["plaid_link_token"] ?: "",
             plaidCursor = map["plaid_cursor"] ?: "",
             plaidInstitutionName = map["plaid_institution_name"] ?: "",
-            cdcEnabled = (map["cdc_enabled"] ?: "0") == "1",
-            cdcServerUrl = map["cdc_server_url"] ?: "http://justins-macbook-air.tail6f17e9.ts.net:8765",
+            cdcEnabled = (map["cdc_enabled"] ?: "1") == "1",
+            cdcServerUrl = map["cdc_server_url"] ?: ServerClient.DEFAULT_MAGIC_DNS_URL,
             cdcToken = map["cdc_token"] ?: "",
             cdcLastSeq = (map["cdc_last_seq"] ?: "0").toLongOrNull() ?: 0L,
             emailEnabled = (map["email_enabled"] ?: "0") == "1",

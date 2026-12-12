@@ -7,10 +7,9 @@ import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import com.budgetpilot.app.data.BudgetPilotDbHelper
+import com.budgetpilot.app.data.ServerClient
 import com.budgetpilot.app.data.TransactionItem
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.time.LocalDate
 
 class BankNotificationListener : NotificationListenerService() {
@@ -115,33 +114,26 @@ class BankNotificationListener : NotificationListenerService() {
 
     private fun forwardLivePurchaseToServer(db: BudgetPilotDbHelper, tx: TransactionItem) {
         val s = db.getSettings()
-        val baseUrl = s.cdcServerUrl.trim().trimEnd('/')
-        if (baseUrl.isBlank()) return
+        if (s.cdcServerUrl.isBlank()) return
         Thread {
             runCatching {
-                val conn = (URL("$baseUrl/api/transactions").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 6_000
-                    readTimeout = 8_000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                    if (s.cdcToken.isNotBlank()) setRequestProperty("X-Webhook-Token", s.cdcToken.trim())
-                }
-                try {
-                    val payload = JSONObject()
-                        .put("date", tx.date)
-                        .put("merchant", tx.merchant)
-                        .put("category", tx.category)
-                        .put("amount", tx.amount)
-                        .put("tx_type", tx.txType)
-                        .put("source", "live_alert")
-                        .put("notes", tx.notes)
-                        .toString()
-                    conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-                    conn.responseCode
-                } finally {
-                    conn.disconnect()
-                }
+                val payload = JSONObject()
+                    .put("date", tx.date)
+                    .put("merchant", tx.merchant)
+                    .put("category", tx.category)
+                    .put("amount", tx.amount)
+                    .put("tx_type", tx.txType)
+                    .put("source", "live_alert")
+                    .put("notes", tx.notes)
+                    .toString()
+                ServerClient.request(
+                    settings = s,
+                    pathWithQuery = "/api/transactions",
+                    method = "POST",
+                    jsonBody = payload,
+                    connectTimeoutMs = 5_000,
+                    readTimeoutMs = 8_000,
+                )
             }
         }.start()
     }

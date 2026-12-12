@@ -90,6 +90,22 @@ def detect_lan_ip() -> str:
         return "127.0.0.1"
 
 
+def detect_tailscale_ip() -> str:
+    """Best-effort detection of this Mac's 100.x Tailscale IPv4 address."""
+    try:
+        import subprocess
+        for bin_path in ("/Applications/Tailscale.app/Contents/MacOS/Tailscale", "tailscale"):
+            try:
+                out = subprocess.check_output([bin_path, "ip", "-4"], text=True, timeout=1.5, stderr=subprocess.DEVNULL).strip()
+                if out and out.startswith("100."):
+                    return out.splitlines()[0].strip()
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return ""
+
+
 def mask_settings(settings: Dict[str, str]) -> Dict[str, Any]:
     """Return settings safe for sending to the frontend (masks Gemini API key & email password)."""
     key = settings.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or ""
@@ -421,7 +437,17 @@ def make_handler(db: FinanceDB, server_port: int):
             qs = parse_qs(parsed.query)
 
             if path == "/api/health":
-                return self._send_json({"ok": True, "time": datetime.now().isoformat(timespec="seconds")})
+                return self._send_json(
+                    {
+                        "ok": True,
+                        "app": "daikoku",
+                        "port": server_port,
+                        "lan_ip": detect_lan_ip(),
+                        "tailscale_ip": detect_tailscale_ip(),
+                        "latest_cdc_seq": db.latest_cdc_seq(),
+                        "time": datetime.now().isoformat(timespec="seconds"),
+                    }
+                )
 
             if path == "/api/dashboard":
                 return self._send_json(build_full_snapshot(db, server_port))
@@ -499,7 +525,7 @@ def make_handler(db: FinanceDB, server_port: int):
                         if flushed:
                             self.wfile.flush()
                             last_ping = time.time()
-                        elif time.time() - last_ping >= 20.0:
+                        elif time.time() - last_ping >= 10.0:
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
                             last_ping = time.time()
@@ -1171,11 +1197,49 @@ def make_handler(db: FinanceDB, server_port: int):
     return BudgetPilotHandler
 
 
+class DaikokuDualStackServer(ThreadingHTTPServer):
+    """Dual-stack IPv4+IPv6 ThreadingHTTPServer with SO_REUSEADDR & TCP keepalive."""
+
+    address_family = socket.AF_INET6
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        try:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except OSError:
+            pass
+        super().server_bind()
+
+    def get_request(self):
+        conn, addr = super().get_request()
+        try:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        return conn, addr
+
+
+class DaikokuIPv4Server(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def get_request(self):
+        conn, addr = super().get_request()
+        try:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        return conn, addr
+
+
 def main() -> None:
     load_dotenv(os.path.join(BASE_DIR, ".env"))
-    parser = argparse.ArgumentParser(description="Run BudgetPilot local web app")
-    parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")))
+    parser = argparse.ArgumentParser(description="Run Daikoku local finance server")
+    parser.add_argument("--host", default=os.environ.get("HOST", "::"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8790")))
     parser.add_argument("--db", default=os.environ.get("DB_PATH", DEFAULT_DB_PATH))
     args = parser.parse_args()
 
@@ -1188,20 +1252,33 @@ def main() -> None:
     plaid_scheduler.start()
 
     handler_cls = make_handler(db, args.port)
-    server = ThreadingHTTPServer((args.host, args.port), handler_cls)
+    bind_host = args.host.strip()
+    if bind_host in ("::", "0.0.0.0", ""):
+        try:
+            server = DaikokuDualStackServer(("::", args.port), handler_cls)
+        except OSError:
+            server = DaikokuIPv4Server(("0.0.0.0", args.port), handler_cls)
+    elif ":" in bind_host:
+        server = DaikokuDualStackServer((bind_host, args.port), handler_cls)
+    else:
+        server = DaikokuIPv4Server((bind_host, args.port), handler_cls)
+
     lan_ip = detect_lan_ip()
+    ts_ip = detect_tailscale_ip()
 
     print("=" * 60)
     print("Daikoku is running!")
     print(f"  Mac browser:     http://127.0.0.1:{args.port}")
+    if ts_ip:
+        print(f"  Tailscale IP:    http://{ts_ip}:{args.port}")
     if lan_ip != "127.0.0.1":
         print(f"  Android (Wi-Fi): http://{lan_ip}:{args.port}")
     print(f"  SQLite database: {args.db}")
-    print("=" * 60)
+    print("=" * 60, flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down BudgetPilot...")
+        print("\nShutting down Daikoku...")
     finally:
         scheduler.stop()
         email_scheduler.stop()

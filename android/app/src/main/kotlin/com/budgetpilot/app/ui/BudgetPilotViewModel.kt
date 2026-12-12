@@ -16,6 +16,7 @@ import com.budgetpilot.app.data.DashboardSnapshot
 import com.budgetpilot.app.data.DebtAccount
 import com.budgetpilot.app.data.PlaidClient
 import com.budgetpilot.app.data.RentAffordabilityResult
+import com.budgetpilot.app.data.ServerClient
 import com.budgetpilot.app.data.TransactionItem
 import com.budgetpilot.app.data.UserProfile
 import com.budgetpilot.app.engine.FinanceEngine
@@ -104,61 +105,72 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
 
     private fun syncChatFromServerQuietly() {
         viewModelScope.launch(Dispatchers.IO) {
-            val baseUrl = db.getSettings().cdcServerUrl.trim().trimEnd('/')
-            if (baseUrl.isBlank()) return@launch
+            val s = db.getSettings()
+            if (s.cdcServerUrl.isBlank()) return@launch
             runCatching {
-                val conn = (URL("$baseUrl/api/chat").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 5_000
-                    readTimeout = 8_000
-                }
-                try {
-                    if (conn.responseCode == 200) {
-                        val obj = JSONObject(conn.inputStream.bufferedReader().readText())
-                        if (obj.has("agent_typing")) {
-                            CdcSyncService.setRemoteAgentTyping(obj.optBoolean("agent_typing", false))
-                        }
-                        val arr = obj.optJSONArray("messages")
-                        if (arr != null && db.syncChatMessagesFromServer(arr) > 0) {
-                            _snapshot.value = db.buildSnapshot()
-                        }
-                        _pendingActions.value = parsePendingActions(obj.optJSONArray("pending_actions"))
+                val res = ServerClient.request(
+                    settings = s,
+                    pathWithQuery = "/api/chat",
+                    method = "GET",
+                    connectTimeoutMs = 5_000,
+                    readTimeoutMs = 8_000,
+                )
+                if (res.isSuccess) {
+                    val obj = JSONObject(res.body)
+                    if (obj.has("agent_typing")) {
+                        CdcSyncService.setRemoteAgentTyping(obj.optBoolean("agent_typing", false))
                     }
-                } finally {
-                    conn.disconnect()
+                    val arr = obj.optJSONArray("messages")
+                    if (arr != null) {
+                        db.syncChatMessagesFromServer(arr)
+                        _snapshot.value = db.buildSnapshot()
+                    }
+                    _pendingActions.value = parsePendingActions(obj.optJSONArray("pending_actions"))
                 }
             }
         }
     }
 
+    fun onAppResumed() {
+        refresh()
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = db.getSettings()
+            if (s.cdcServerUrl.isBlank()) return@launch
+            if (ServerClient.probeHealth(s)) {
+                syncChatFromServerQuietly()
+            }
+        }
+    }
+
+    fun reconnectServer() {
+        ServerClient.resetCache()
+        CdcSyncService.reconnectNow(getApplication())
+        pullToSyncWithServer()
+    }
+
     fun confirmPendingAction(actionId: Long) {
         viewModelScope.launch(Dispatchers.IO) {
-            val baseUrl = db.getSettings().cdcServerUrl.trim().trimEnd('/')
-            if (baseUrl.isBlank()) return@launch
+            val s = db.getSettings()
+            if (s.cdcServerUrl.isBlank()) return@launch
             _busy.value = true
             try {
-                val conn = (URL("$baseUrl/api/agent/actions/$actionId/confirm").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 8_000
-                    readTimeout = 15_000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                val res = ServerClient.request(
+                    settings = s,
+                    pathWithQuery = "/api/agent/actions/$actionId/confirm",
+                    method = "POST",
+                    jsonBody = "{}",
+                    connectTimeoutMs = 6_000,
+                    readTimeoutMs = 15_000,
+                )
+                val resp = runCatching { JSONObject(res.body) }.getOrElse { JSONObject() }
+                if (resp.has("pending_actions")) {
+                    _pendingActions.value = parsePendingActions(resp.optJSONArray("pending_actions"))
                 }
-                try {
-                    conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
-                    val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-                    val resp = JSONObject(stream?.bufferedReader()?.readText() ?: "{}")
-                    if (resp.has("pending_actions")) {
-                        _pendingActions.value = parsePendingActions(resp.optJSONArray("pending_actions"))
-                    }
-                    if (resp.optBoolean("ok", false)) {
-                        _message.value = "Change confirmed & applied!"
-                        pullToSyncWithServer()
-                    } else {
-                        _message.value = resp.optString("error", "Could not apply change")
-                    }
-                } finally {
-                    conn.disconnect()
+                if (resp.optBoolean("ok", false)) {
+                    _message.value = "Change confirmed & applied!"
+                    pullToSyncWithServer()
+                } else {
+                    _message.value = resp.optString("error", "Could not apply change (HTTP ${res.code})")
                 }
             } catch (e: Exception) {
                 _message.value = "Confirm failed: ${e.message}"
@@ -170,27 +182,23 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
 
     fun cancelPendingAction(actionId: Long) {
         viewModelScope.launch(Dispatchers.IO) {
-            val baseUrl = db.getSettings().cdcServerUrl.trim().trimEnd('/')
-            if (baseUrl.isBlank()) return@launch
+            val s = db.getSettings()
+            if (s.cdcServerUrl.isBlank()) return@launch
             try {
-                val conn = (URL("$baseUrl/api/agent/actions/$actionId/cancel").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 8_000
-                    readTimeout = 10_000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                }
-                try {
-                    conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
-                    if (conn.responseCode in 200..299) {
-                        val resp = JSONObject(conn.inputStream.bufferedReader().readText())
-                        if (resp.has("pending_actions")) {
-                            _pendingActions.value = parsePendingActions(resp.optJSONArray("pending_actions"))
-                        }
-                        _message.value = "Proposed change cancelled."
+                val res = ServerClient.request(
+                    settings = s,
+                    pathWithQuery = "/api/agent/actions/$actionId/cancel",
+                    method = "POST",
+                    jsonBody = "{}",
+                    connectTimeoutMs = 6_000,
+                    readTimeoutMs = 10_000,
+                )
+                if (res.isSuccess) {
+                    val resp = JSONObject(res.body)
+                    if (resp.has("pending_actions")) {
+                        _pendingActions.value = parsePendingActions(resp.optJSONArray("pending_actions"))
                     }
-                } finally {
-                    conn.disconnect()
+                    _message.value = "Proposed change cancelled."
                 }
             } catch (_: Exception) {}
         }
@@ -371,18 +379,17 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                     }
 
                     val encodedToken = URLEncoder.encode(token, "UTF-8")
-                    val conn = (URL("$baseUrl/api/sync/full?token=$encodedToken").openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        connectTimeout = 8_000
-                        readTimeout = 25_000
-                        doOutput = true
-                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                    }
                     try {
-                        conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-                        val code = conn.responseCode
-                        val bodyText = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                            ?.bufferedReader()?.readText().orEmpty()
+                        val res = ServerClient.request(
+                            settings = s,
+                            pathWithQuery = "/api/sync/full?token=$encodedToken",
+                            method = "POST",
+                            jsonBody = payload.toString(),
+                            connectTimeoutMs = 6_000,
+                            readTimeoutMs = 40_000,
+                        )
+                        val code = res.code
+                        val bodyText = res.body
 
                         if (code == 200) {
                             val resp = JSONObject(bodyText)
@@ -402,6 +409,7 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                             _snapshot.value = snap
                             _rentPreview.value = snap.rent
                             com.budgetpilot.app.widget.DailySpendWidgetProvider.updateAll(getApplication())
+                            CdcSyncService.ensureRunning(getApplication())
 
                             val parts = mutableListOf<String>()
                             if (backedUp > 0) parts += "backed up $backedUp"
@@ -421,8 +429,6 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                         }
                     } catch (_: Exception) {
                         // Fall through to local refresh below
-                    } finally {
-                        conn.disconnect()
                     }
                 }
 
@@ -636,47 +642,42 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                 var handledByServer = false
                 if (baseUrl.isNotBlank()) {
                     try {
-                        val conn = (URL("$baseUrl/api/chat").openConnection() as HttpURLConnection).apply {
-                            requestMethod = "POST"
-                            connectTimeout = 8_000
-                            readTimeout = 90_000
-                            doOutput = true
-                            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                        }
-                        try {
-                            val reqJson = JSONObject().put("message", clean).toString()
-                            conn.outputStream.use { it.write(reqJson.toByteArray(Charsets.UTF_8)) }
-                            if (conn.responseCode == 200) {
-                                val respText = conn.inputStream.bufferedReader().readText()
-                                val resp = JSONObject(respText)
-                                val replyObj = resp.optJSONObject("reply")
-                                val replyText = replyObj?.optString("content").orEmpty().trim()
-                                val modelUsed = replyObj?.optString("model").orEmpty().ifBlank { "server-agent" }
-                                if (resp.has("pending_actions")) {
-                                    _pendingActions.value = parsePendingActions(resp.optJSONArray("pending_actions"))
-                                }
-                                val serverMsgs = resp.optJSONArray("messages")
-                                if (serverMsgs != null) {
-                                    db.syncChatMessagesFromServer(serverMsgs)
-                                } else if (replyText.isNotBlank()) {
-                                    db.addChatMessage(
-                                        role = "assistant",
-                                        content = replyText,
-                                        model = modelUsed,
-                                    )
-                                }
-                                if (replyText.isNotBlank() || serverMsgs != null) {
-                                    val updated = db.buildSnapshot()
-                                    _snapshot.value = updated
-                                    _rentPreview.value = updated.rent
-                                    if (autoSpeak && replyText.isNotBlank()) {
-                                        _lastAssistantSpeech.value = System.currentTimeMillis() to replyText
-                                    }
-                                    handledByServer = true
-                                }
+                        val reqJson = JSONObject().put("message", clean).toString()
+                        val res = ServerClient.request(
+                            settings = settings,
+                            pathWithQuery = "/api/chat",
+                            method = "POST",
+                            jsonBody = reqJson,
+                            connectTimeoutMs = 6_000,
+                            readTimeoutMs = 90_000,
+                        )
+                        if (res.isSuccess) {
+                            val resp = JSONObject(res.body)
+                            val replyObj = resp.optJSONObject("reply")
+                            val replyText = replyObj?.optString("content").orEmpty().trim()
+                            val modelUsed = replyObj?.optString("model").orEmpty().ifBlank { "server-agent" }
+                            if (resp.has("pending_actions")) {
+                                _pendingActions.value = parsePendingActions(resp.optJSONArray("pending_actions"))
                             }
-                        } finally {
-                            conn.disconnect()
+                            val serverMsgs = resp.optJSONArray("messages")
+                            if (serverMsgs != null) {
+                                db.syncChatMessagesFromServer(serverMsgs)
+                            } else if (replyText.isNotBlank()) {
+                                db.addChatMessage(
+                                    role = "assistant",
+                                    content = replyText,
+                                    model = modelUsed,
+                                )
+                            }
+                            if (replyText.isNotBlank() || serverMsgs != null) {
+                                val updated = db.buildSnapshot()
+                                _snapshot.value = updated
+                                _rentPreview.value = updated.rent
+                                if (autoSpeak && replyText.isNotBlank()) {
+                                    _lastAssistantSpeech.value = System.currentTimeMillis() to replyText
+                                }
+                                handledByServer = true
+                            }
                         }
                     } catch (_: Exception) {
                         // Fall back to on-device Gemini client below
@@ -717,15 +718,16 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
     fun clearChat() {
         viewModelScope.launch(Dispatchers.IO) {
             db.clearChat()
-            val baseUrl = db.getSettings().cdcServerUrl.trim().trimEnd('/')
-            if (baseUrl.isNotBlank()) {
+            val s = db.getSettings()
+            if (s.cdcServerUrl.isNotBlank()) {
                 runCatching {
-                    val conn = (URL("$baseUrl/api/chat").openConnection() as HttpURLConnection).apply {
-                        requestMethod = "DELETE"
-                        connectTimeout = 5_000
-                        readTimeout = 8_000
-                    }
-                    try { conn.responseCode } finally { conn.disconnect() }
+                    ServerClient.request(
+                        settings = s,
+                        pathWithQuery = "/api/chat",
+                        method = "DELETE",
+                        connectTimeoutMs = 5_000,
+                        readTimeoutMs = 8_000,
+                    )
                 }
             }
             refresh()
@@ -761,8 +763,9 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
     fun saveSettings(settings: AppSettings) {
         viewModelScope.launch(Dispatchers.IO) {
             db.saveSettings(settings)
+            ServerClient.resetCache()
             if (settings.cdcEnabled && settings.cdcServerUrl.isNotBlank()) {
-                CdcSyncService.start(getApplication())
+                CdcSyncService.reconnectNow(getApplication())
             } else {
                 CdcSyncService.stop(getApplication())
             }

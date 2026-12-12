@@ -7,6 +7,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -14,7 +18,7 @@ import com.budgetpilot.app.MainActivity
 import com.budgetpilot.app.R
 import com.budgetpilot.app.data.BudgetPilotDbHelper
 import com.budgetpilot.app.data.DebtAccount
-import com.budgetpilot.app.data.TransactionItem
+import com.budgetpilot.app.data.ServerClient
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,22 +26,26 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
 import java.time.LocalDate
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Always-on Android ForegroundService (dataSync) that stays connected to the
- * BudgetPilot server's SQLite CDC Server-Sent Events stream (/api/cdc/stream)
- * even when the app UI is closed, applying changes locally and firing instant
- * native Android push notifications.
+ * Network-aware Android ForegroundService (dataSync) that stays connected to the
+ * Daikoku Mac server's SQLite CDC Server-Sent Events stream (/api/cdc/stream).
+ *
+ * Resilience features:
+ * - Listens to ConnectivityManager NetworkCallback (Wi-Fi, cellular, and Tailscale VPN)
+ *   to immediately drop stale sockets and reconnect in <1s on any network handoff.
+ * - Uses ServerClient for automatic MagicDNS -> direct Tailscale IPv4 failover.
+ * - Handles Android 15+ dataSync FGS onTimeout cleanly without crashing; MainActivity.onResume
+ *   restarts the service whenever the user returns to the app.
  */
 class CdcSyncService : Service() {
 
     companion object {
         private const val CHANNEL_SYNC = "budgetpilot_cdc_sync"
         private const val FOREGROUND_ID = 4201
+        private const val ACTION_RECONNECT = "com.budgetpilot.app.action.CDC_RECONNECT"
 
         private val _status = MutableStateFlow("Off")
         val status: StateFlow<String> = _status.asStateFlow()
@@ -51,21 +59,52 @@ class CdcSyncService : Service() {
         private val _remoteAgentTyping = MutableStateFlow(false)
         val remoteAgentTyping: StateFlow<Boolean> = _remoteAgentTyping.asStateFlow()
 
+        @Volatile
+        private var serviceAlive: Boolean = false
+
         fun setRemoteAgentTyping(typing: Boolean) {
             _remoteAgentTyping.value = typing
         }
 
         fun start(context: Context) {
             val intent = Intent(context, CdcSyncService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }
+        }
+
+        fun ensureRunning(context: Context) {
+            val s = BudgetPilotDbHelper.getInstance(context).getSettings()
+            if (!s.cdcEnabled || s.cdcServerUrl.isBlank()) return
+            if (!serviceAlive || _status.value == "Off") {
+                start(context)
+            } else if (_status.value != "Live") {
+                reconnectNow(context)
+            }
+        }
+
+        fun reconnectNow(context: Context) {
+            val s = BudgetPilotDbHelper.getInstance(context).getSettings()
+            if (!s.cdcEnabled || s.cdcServerUrl.isBlank()) return
+            val intent = Intent(context, CdcSyncService::class.java).apply {
+                action = ACTION_RECONNECT
+            }
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
             }
         }
 
         fun stop(context: Context) {
             context.stopService(Intent(context, CdcSyncService::class.java))
+            serviceAlive = false
             _status.value = "Off"
             _statusDetail.value = ""
             _remoteAgentTyping.value = false
@@ -73,29 +112,115 @@ class CdcSyncService : Service() {
     }
 
     private val running = AtomicBoolean(false)
+    private val reconnectRequested = AtomicBoolean(false)
+    private val sleepLock = Object()
     private var workerThread: Thread? = null
     @Volatile
     private var activeConn: HttpURLConnection? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        serviceAlive = true
+        registerNetworkMonitor()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startAsForeground("Connecting to live server...")
+        serviceAlive = true
+        startAsForeground(if (_status.value == "Live") "Connected to live server" else "Connecting to live server...")
         if (running.compareAndSet(false, true)) {
-            workerThread = Thread(::runSseLoop, "BudgetPilot-CDC-SSE").apply {
+            workerThread = Thread(::runSseLoop, "Daikoku-CDC-SSE").apply {
                 isDaemon = true
                 start()
             }
+        } else if (intent?.action == ACTION_RECONNECT) {
+            nudgeReconnect()
         }
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ 6-hour dataSync FGS timeout: stop cleanly without crashing;
+        // MainActivity.onResume() restarts immediately when user opens the app.
+        stopSelf()
+    }
+
     override fun onDestroy() {
+        serviceAlive = false
         running.set(false)
+        unregisterNetworkMonitor()
         runCatching { activeConn?.disconnect() }
+        synchronized(sleepLock) { sleepLock.notifyAll() }
         workerThread?.interrupt()
         _status.value = "Off"
+        _remoteAgentTyping.value = false
         super.onDestroy()
+    }
+
+    private fun registerNetworkMonitor() {
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            connectivityManager = cm
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) // also watch Tailscale VPN!
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (_status.value != "Live") {
+                        nudgeReconnect()
+                    }
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    // When Tailscale VPN attaches or network switches, wake up any backing-off loop
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && _status.value != "Live") {
+                        nudgeReconnect()
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    // Tear down stale half-open socket quickly if network drops
+                    if (_status.value == "Live") {
+                        nudgeReconnect()
+                    }
+                }
+            }
+            networkCallback = cb
+            cm.registerNetworkCallback(req, cb)
+        }
+    }
+
+    private fun unregisterNetworkMonitor() {
+        runCatching {
+            val cm = connectivityManager
+            val cb = networkCallback
+            if (cm != null && cb != null) {
+                cm.unregisterNetworkCallback(cb)
+            }
+        }
+        networkCallback = null
+        connectivityManager = null
+    }
+
+    private fun nudgeReconnect() {
+        reconnectRequested.set(true)
+        ServerClient.resetCache()
+        runCatching { activeConn?.disconnect() }
+        synchronized(sleepLock) { sleepLock.notifyAll() }
+    }
+
+    private fun waitBackoff(ms: Long) {
+        synchronized(sleepLock) {
+            if (!running.get() || reconnectRequested.get()) return
+            try {
+                sleepLock.wait(ms)
+            } catch (_: InterruptedException) {
+            }
+        }
     }
 
     private fun startAsForeground(statusText: String) {
@@ -106,7 +231,7 @@ class CdcSyncService : Service() {
                 "Live Server CDC Sync",
                 NotificationManager.IMPORTANCE_MIN,
             ).apply {
-                description = "Keeps BudgetPilot connected for real-time server CDC push updates"
+                description = "Keeps Daikoku connected for real-time server CDC push updates"
                 setShowBadge(false)
             }
         )
@@ -152,66 +277,65 @@ class CdcSyncService : Service() {
 
     private fun runSseLoop() {
         val db = BudgetPilotDbHelper.getInstance(applicationContext)
-        var backoffMs = 5_000L
+        var backoffMs = 1_500L
         var firstAttempt = true
 
         while (running.get()) {
+            if (reconnectRequested.compareAndSet(true, false)) {
+                backoffMs = 1_500L
+            }
             val s = db.getSettings()
             if (!s.cdcEnabled || s.cdcServerUrl.isBlank()) {
                 stopSelf()
                 return
             }
-            val base = s.cdcServerUrl.trim().trimEnd('/')
-            val tokEnc = URLEncoder.encode(s.cdcToken.trim(), "UTF-8")
-            val streamUrl = "$base/api/cdc/stream?since=${s.cdcLastSeq}&token=$tokEnc"
 
             try {
-                if (firstAttempt) {
-                    setSyncState("Connecting", "Connecting to $base...")
+                if (firstAttempt || _status.value != "Live") {
+                    setSyncState("Connecting", "Connecting to Daikoku server...")
                     firstAttempt = false
                 }
-                val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    setRequestProperty("Accept", "text/event-stream")
-                    setRequestProperty("Cache-Control", "no-cache")
-                    if (s.cdcToken.isNotBlank()) setRequestProperty("X-Webhook-Token", s.cdcToken.trim())
-                    connectTimeout = 10_000
-                    readTimeout = 45_000 // server sends keepalive every 20s
-                }
+                val (connectedBase, conn) = ServerClient.openSseConnection(
+                    settings = s,
+                    sinceSeq = s.cdcLastSeq,
+                    connectTimeoutMs = 7_000,
+                    readTimeoutMs = 25_000, // server sends keepalive every 10s
+                )
                 activeConn = conn
 
                 val code = conn.responseCode
                 if (code == 401 || code == 403) {
                     conn.disconnect()
                     setSyncState("Auth Error", "Invalid or missing Server Webhook Token (HTTP $code)")
-                    Thread.sleep(15_000L)
+                    waitBackoff(12_000L)
                     continue
                 }
                 if (code != 200) {
                     conn.disconnect()
-                    setSyncState("Offline", "Server returned HTTP $code — retrying quietly")
-                    Thread.sleep(backoffMs)
-                    backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+                    setSyncState("Offline", "Server returned HTTP $code — retrying")
+                    waitBackoff(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
                     continue
                 }
 
-                backoffMs = 5_000L
-                setSyncState("Live", "Connected to server CDC stream")
-                reconcileChatFromServer(db, base)
+                backoffMs = 1_500L
+                val shortHost = connectedBase.removePrefix("http://").removePrefix("https://")
+                setSyncState("Live", "Connected ($shortHost)")
+                reconcileChatFromServer(db, s)
 
                 BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                     var currentEvent = ""
                     val dataBuf = StringBuilder()
-                    while (running.get()) {
+                    while (running.get() && !reconnectRequested.get()) {
                         val line = reader.readLine() ?: break
                         when {
-                            line.startsWith(":") -> { /* keepalive */ }
+                            line.startsWith(":") -> { /* 10s keepalive */ }
                             line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
                             line.startsWith("data:") -> dataBuf.append(line.removePrefix("data:").trim())
                             line.isBlank() -> {
                                 if (dataBuf.isNotEmpty()) {
                                     when (currentEvent) {
-                                        "cdc" -> applyCdcEvent(db, dataBuf.toString(), base)
+                                        "cdc" -> applyCdcEvent(db, dataBuf.toString(), s)
                                         "typing", "ready" -> {
                                             val obj = runCatching { JSONObject(dataBuf.toString()) }.getOrNull()
                                             if (obj != null && obj.has("typing")) {
@@ -227,18 +351,23 @@ class CdcSyncService : Service() {
                     }
                 }
                 conn.disconnect()
+                // Clean EOF or requested reconnect: retry quickly
+                if (running.get() && !reconnectRequested.get()) {
+                    setSyncState("Connecting", "Reconnecting to Daikoku server...")
+                    waitBackoff(1_500L)
+                }
             } catch (_: InterruptedException) {
                 break
             } catch (e: Exception) {
                 _remoteAgentTyping.value = false
                 if (!running.get()) break
-                setSyncState("Offline", "Server unreachable (${e.javaClass.simpleName}) — make sure app.py is running on Mac")
-                try {
-                    Thread.sleep(backoffMs)
-                } catch (_: InterruptedException) {
-                    break
+                if (reconnectRequested.get()) {
+                    backoffMs = 1_500L
+                    continue
                 }
-                backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+                setSyncState("Offline", "Server unreachable (${e.javaClass.simpleName}) — retrying")
+                waitBackoff(backoffMs)
+                backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
             } finally {
                 runCatching { activeConn?.disconnect() }
                 activeConn = null
@@ -246,7 +375,7 @@ class CdcSyncService : Service() {
         }
     }
 
-    private fun applyCdcEvent(db: BudgetPilotDbHelper, rawJson: String, baseUrl: String) {
+    private fun applyCdcEvent(db: BudgetPilotDbHelper, rawJson: String, settings: com.budgetpilot.app.data.AppSettings) {
         val ev = runCatching { JSONObject(rawJson) }.getOrNull() ?: return
         val seq = ev.optLong("seq", 0L)
         if (seq <= 0L) return
@@ -315,12 +444,8 @@ class CdcSyncService : Service() {
                 }
             }
             "chat_messages" -> when (op) {
-                "INSERT" -> {
-                    reconcileChatFromServer(db, baseUrl)
-                }
-                "CLEAR" -> {
-                    db.clearChat()
-                }
+                "INSERT" -> reconcileChatFromServer(db, settings)
+                "CLEAR" -> db.clearChat()
             }
             "pending_actions" -> {
                 // Triggers ViewModel to refresh pending confirmation cards live
@@ -337,30 +462,25 @@ class CdcSyncService : Service() {
         _lastEventTick.value = seq
     }
 
-    private fun reconcileChatFromServer(db: BudgetPilotDbHelper, baseUrl: String) {
+    private fun reconcileChatFromServer(db: BudgetPilotDbHelper, settings: com.budgetpilot.app.data.AppSettings) {
         runCatching {
-            val conn = (URL("$baseUrl/api/chat").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 6_000
-                readTimeout = 8_000
-            }
-            try {
-                if (conn.responseCode == 200) {
-                    val body = conn.inputStream.bufferedReader().readText()
-                    val obj = JSONObject(body)
-                    if (obj.has("agent_typing")) {
-                        _remoteAgentTyping.value = obj.optBoolean("agent_typing", false)
-                    }
-                    val arr = obj.optJSONArray("messages")
-                    if (arr != null) {
-                        val added = db.syncChatMessagesFromServer(arr)
-                        if (added > 0) {
-                            _lastEventTick.value = System.currentTimeMillis()
-                        }
-                    }
+            val res = ServerClient.request(
+                settings = settings,
+                pathWithQuery = "/api/chat",
+                method = "GET",
+                connectTimeoutMs = 5_000,
+                readTimeoutMs = 8_000,
+            )
+            if (res.isSuccess) {
+                val obj = JSONObject(res.body)
+                if (obj.has("agent_typing")) {
+                    _remoteAgentTyping.value = obj.optBoolean("agent_typing", false)
                 }
-            } finally {
-                conn.disconnect()
+                val arr = obj.optJSONArray("messages")
+                if (arr != null) {
+                    db.syncChatMessagesFromServer(arr)
+                    _lastEventTick.value = System.currentTimeMillis()
+                }
             }
         }
     }

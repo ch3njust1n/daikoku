@@ -1,13 +1,19 @@
 package com.budgetpilot.app.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -45,6 +51,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.budgetpilot.app.ui.screens.CoachScreen
@@ -52,6 +60,7 @@ import com.budgetpilot.app.ui.screens.ForecastScreen
 import com.budgetpilot.app.ui.screens.OverviewScreen
 import com.budgetpilot.app.ui.screens.SettingsScreen
 import com.budgetpilot.app.ui.screens.SpendingScreen
+import com.budgetpilot.app.ui.theme.AlertRed
 import com.budgetpilot.app.ui.theme.BgCanvas
 import com.budgetpilot.app.ui.theme.BorderHairline
 import com.budgetpilot.app.ui.theme.BrandGreen
@@ -135,6 +144,34 @@ fun BudgetPilotApp(
                 },
                 actions = {
                     if (!showSettings) {
+                        val (dotColor, pillLabel) = when (cdcStatus) {
+                            "Live" -> Color(0xFF34D399) to "Live"
+                            "Connecting" -> Color(0xFFFBBF24) to "Syncing"
+                            "Auth Error" -> AlertRed to "Auth"
+                            else -> AlertRed to "Reconnect"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = SurfaceTint,
+                            border = BorderStroke(1.dp, BorderHairline),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { viewModel.reconnectServer() },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = pillLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (cdcStatus == "Live") InkSecondary else InkPrimary,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
                         IconButton(onClick = { showSettings = true }) {
                             Icon(Icons.Default.Settings, contentDescription = "Settings", tint = InkSecondary)
                         }
