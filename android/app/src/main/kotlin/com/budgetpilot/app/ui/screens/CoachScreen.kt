@@ -232,7 +232,8 @@ fun CoachScreen(
     speakingText: String = "",
     onSendChat: (String, Boolean) -> Unit,
     onExecuteWidgetAction: (String) -> Unit,
-    onConfirmAction: (Long) -> Unit = {},
+    onConfirmAllActions: (List<Long>) -> Unit = {},
+    onCancelAllActions: (List<Long>) -> Unit = {},
     onCancelAction: (Long) -> Unit = {},
     onStartVoiceInput: ((String) -> Unit) -> Unit,
     onSpeak: (String) -> Unit,
@@ -256,9 +257,9 @@ fun CoachScreen(
         onSendChat(finalMsg, speak)
     }
 
-    val openPending = pendingActions.filter { it.status == "pending" }
+    val openPending = pendingActions.filter { it.status == "pending" }.sortedBy { it.id }
     LaunchedEffect(messages.size, openPending.size, isBusy) {
-        val total = messages.size + openPending.size + (if (isBusy) 1 else 0)
+        val total = messages.size + (if (openPending.isNotEmpty()) 1 else 0) + (if (isBusy) 1 else 0)
         if (total > 0) {
             listState.animateScrollToItem(total)
         }
@@ -404,8 +405,9 @@ fun CoachScreen(
                     }
                 }
                 if (openPending.isNotEmpty()) {
-                    items(openPending.size) { pIdx ->
-                        val act = openPending[pIdx]
+                    item {
+                        val count = openPending.size
+                        val ids = openPending.map { it.id }
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = SurfaceWhite,
@@ -422,36 +424,72 @@ fun CoachScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        "CONFIRM CHANGE",
+                                        if (count > 1) "CONFIRM $count CHANGES" else "CONFIRM CHANGE",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = Color(0xFFFBBF24),
                                         fontWeight = FontWeight.Bold,
                                     )
                                     Text(
-                                        "${act.action} • #${act.id}",
+                                        if (count > 1) "Review before applying" else "${openPending.first().action} • #${openPending.first().id}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = InkSecondary,
                                     )
                                 }
-                                Text(
-                                    act.summary,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = InkPrimary,
-                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    openPending.forEach { act ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = if (count > 1) "• ${act.summary}" else act.summary,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = InkPrimary,
+                                                )
+                                                if (count > 1) {
+                                                    Text(
+                                                        text = "${act.action} • #${act.id}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = InkSecondary,
+                                                    )
+                                                }
+                                            }
+                                            if (count > 1) {
+                                                IconButton(
+                                                    onClick = { onCancelAction(act.id) },
+                                                    enabled = !isBusy,
+                                                    modifier = Modifier.size(26.dp),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.Close,
+                                                        contentDescription = "Skip change",
+                                                        tint = InkSecondary,
+                                                        modifier = Modifier.size(15.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(
-                                        onClick = { onConfirmAction(act.id) },
+                                        onClick = { onConfirmAllActions(ids) },
                                         enabled = !isBusy,
                                         modifier = Modifier.weight(1f),
                                     ) {
-                                        Text("Confirm & Apply", maxLines = 1)
+                                        Text(
+                                            if (count > 1) "Confirm All ($count)" else "Confirm & Apply",
+                                            maxLines = 1,
+                                        )
                                     }
                                     OutlinedButton(
-                                        onClick = { onCancelAction(act.id) },
+                                        onClick = { onCancelAllActions(ids) },
                                         enabled = !isBusy,
                                     ) {
-                                        Text("Cancel", maxLines = 1)
+                                        Text(if (count > 1) "Cancel All" else "Cancel", maxLines = 1)
                                     }
                                 }
                             }

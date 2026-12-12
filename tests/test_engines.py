@@ -304,6 +304,87 @@ class TestHTTPAPI(unittest.TestCase):
         em_res = json.loads(raw)
         self.assertEqual(em_res["transaction"]["category"], "Groceries")
 
+    def test_grouped_confirmations_rent_sync_and_chat_dedup(self):
+        # 1. Chat deduplication by client_msg_id and by identical rapid resend
+        code1, raw1 = self._req(
+            "POST",
+            "/api/chat",
+            {"message": "What is my paycheck after taxes?", "client_msg_id": "req-uuid-1"},
+        )
+        self.assertEqual(code1, 200)
+        self.assertFalse(json.loads(raw1).get("deduplicated", False))
+
+        # Exact same client_msg_id should deduplicate cleanly
+        code2, raw2 = self._req(
+            "POST",
+            "/api/chat",
+            {"message": "What is my paycheck after taxes?", "client_msg_id": "req-uuid-1"},
+        )
+        self.assertEqual(code2, 200)
+        self.assertTrue(json.loads(raw2).get("deduplicated", False))
+
+        # Different client_msg_id but identical text within 90s should also deduplicate
+        code3, raw3 = self._req(
+            "POST",
+            "/api/chat",
+            {"message": "What is my paycheck after taxes?", "client_msg_id": "req-uuid-2"},
+        )
+        self.assertEqual(code3, 200)
+        self.assertTrue(json.loads(raw3).get("deduplicated", False))
+
+        user_msgs = [m for m in self.db.list_chat_messages(50) if m["role"] == "user"]
+        self.assertEqual(len(user_msgs), 1)
+
+        # 2. Single update_profile confirmation auto-syncs Housing & Rent budget + payoff_plan_json
+        self.db.update_settings(
+            {
+                "payoff_plan_json": json.dumps({"est_rent": 1800, "est_utilities": 175, "strategy": "avalanche"}),
+            }
+        )
+        a1 = self.db.create_pending_action(
+            "update_profile",
+            "Update rent to $2,450/mo and utilities to $210/mo",
+            json.dumps({"candidate_rent": 2450, "utilities_monthly": 210}),
+        )
+        a2 = self.db.create_pending_action(
+            "set_budget",
+            "Reduce Transportation to $50/mo",
+            json.dumps({"category": "Transportation", "monthly_limit": 50, "kind": "essential"}),
+        )
+
+        # Confirm all in a single grouped call
+        code_ok, raw_ok = self._req(
+            "POST",
+            "/api/agent/actions/confirm-all",
+            {"ids": [a1["id"], a2["id"]]},
+        )
+        self.assertEqual(code_ok, 200)
+        res_ok = json.loads(raw_ok)
+        self.assertEqual(res_ok["confirmed_count"], 2)
+
+        prof = self.db.get_profile()
+        self.assertAlmostEqual(prof["candidate_rent"], 2450.0, places=2)
+        self.assertAlmostEqual(prof["utilities_monthly"], 210.0, places=2)
+        budgets = {b["category"]: b["monthly_limit"] for b in self.db.list_budgets()}
+        self.assertAlmostEqual(budgets["Housing & Rent"], 2450.0, places=2)
+        self.assertAlmostEqual(budgets["Utilities"], 210.0, places=2)
+        self.assertAlmostEqual(budgets["Transportation"], 50.0, places=2)
+        plan = json.loads(self.db.get_settings()["payoff_plan_json"])
+        self.assertAlmostEqual(plan["est_rent"], 2450.0, places=2)
+        self.assertAlmostEqual(plan["est_utilities"], 210.0, places=2)
+
+        # 3. Cancel-all endpoint
+        a3 = self.db.create_pending_action("delete_budget", "Remove Insurance", json.dumps({"category": "Insurance"}))
+        a4 = self.db.create_pending_action("set_budget", "Set Other to $25", json.dumps({"category": "Other", "monthly_limit": 25}))
+        code_c, raw_c = self._req(
+            "POST",
+            "/api/agent/actions/cancel-all",
+            {"ids": [a3["id"], a4["id"]]},
+        )
+        self.assertEqual(code_c, 200)
+        self.assertEqual(json.loads(raw_c)["cancelled_count"], 2)
+        self.assertEqual(len(self.db.list_pending_actions(status="pending")), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

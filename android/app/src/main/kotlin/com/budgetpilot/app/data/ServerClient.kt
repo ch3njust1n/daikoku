@@ -83,6 +83,9 @@ object ServerClient {
 
     /**
      * Execute a one-shot REST request with automatic failover across MagicDNS and direct Tailscale IP.
+     *
+     * IMPORTANT: For mutating POST/PUT/DELETE requests, once the request body has been transmitted to
+     * the server we NEVER retry on read timeout (prevents duplicate chat messages / duplicate writes).
      */
     fun request(
         settings: AppSettings,
@@ -91,6 +94,7 @@ object ServerClient {
         jsonBody: String? = null,
         connectTimeoutMs: Int = 5_000,
         readTimeoutMs: Int = 12_000,
+        retryOnReadTimeout: Boolean = (method.uppercase() == "GET"),
     ): HttpResult {
         val candidates = candidateBaseUrls(settings.cdcServerUrl)
         if (candidates.isEmpty()) {
@@ -102,6 +106,7 @@ object ServerClient {
 
         for (base in candidates) {
             var conn: HttpURLConnection? = null
+            var bodySent = false
             try {
                 conn = (URL("$base$cleanPath").openConnection() as HttpURLConnection).apply {
                     requestMethod = method
@@ -120,6 +125,7 @@ object ServerClient {
                 }
                 if (jsonBody != null) {
                     conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+                    bodySent = true
                 }
                 val code = conn.responseCode
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -128,7 +134,11 @@ object ServerClient {
                 return HttpResult(code = code, body = body, baseUrl = base)
             } catch (e: Exception) {
                 lastError = e
-                // If the cached endpoint failed, drop it so next attempt tries primary/fallback cleanly
+                // If a mutating request already transmitted its body and timed out waiting for the response,
+                // do NOT re-transmit to a fallback endpoint (the server is already processing it!).
+                if (bodySent && !retryOnReadTimeout && e is java.net.SocketTimeoutException) {
+                    throw e
+                }
                 if (lastGoodBaseUrl == base) {
                     lastGoodBaseUrl = null
                 }

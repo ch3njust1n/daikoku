@@ -957,6 +957,7 @@ class FinanceDB:
             "email_poll_minutes",
             "email_lookback_days",
             "email_sender_filter",
+            "payoff_plan_json",
         }
         with self._connect() as conn:
             for k, v in updates.items():

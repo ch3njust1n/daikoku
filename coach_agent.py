@@ -126,7 +126,7 @@ TOOL_DECLARATIONS = [
             "'add_investment' ({account_name, institution_name, account_type, balance, cost_basis}), "
             "'update_investment' ({id, account_name, institution_name, account_type, balance, cost_basis}), "
             "'delete_investment' ({id}), "
-            "'update_profile' ({gross_annual, state, filing_status, candidate_rent, utilities_monthly, extra_debt_payment, debt_strategy}), "
+            "'update_profile' ({gross_annual, state, filing_status, candidate_rent, utilities_monthly, extra_debt_payment, debt_strategy} — NOTE: updating candidate_rent or utilities_monthly automatically keeps the Housing & Rent / Utilities budgets and saved Forecast plan in sync, so NEVER also call set_budget for rent or utilities!), "
             "'sync_plaid' ({})."
         ),
         "parameters": {
@@ -307,7 +307,36 @@ def _exec_modify_app_data(db: FinanceDB, action: str, payload_json: str) -> Dict
             return {"ok": ok, "deleted_category": str(payload.get("category") or "")}
         if act == "update_profile":
             res = db.update_profile(payload)
-            return {"ok": True, "profile_updated": True, "profile": res}
+            synced_extras = []
+            # Keep Spend budgets and saved Forecast payoff_plan automatically in sync with profile rent/utilities/strategy
+            if payload.get("candidate_rent") is not None:
+                rent_v = max(0.0, float(payload["candidate_rent"]))
+                db.upsert_budget("Housing & Rent", rent_v, "essential")
+                synced_extras.append(f"Housing & Rent budget -> ${rent_v:,.0f}/mo")
+            if payload.get("utilities_monthly") is not None:
+                util_v = max(0.0, float(payload["utilities_monthly"]))
+                db.upsert_budget("Utilities", util_v, "essential")
+                synced_extras.append(f"Utilities budget -> ${util_v:,.0f}/mo")
+            try:
+                raw_plan = (db.get_settings().get("payoff_plan_json") or "").strip()
+                if raw_plan:
+                    plan = json.loads(raw_plan)
+                    changed_plan = False
+                    if payload.get("candidate_rent") is not None:
+                        plan["est_rent"] = max(0.0, float(payload["candidate_rent"]))
+                        changed_plan = True
+                    if payload.get("utilities_monthly") is not None:
+                        plan["est_utilities"] = max(0.0, float(payload["utilities_monthly"]))
+                        changed_plan = True
+                    if payload.get("debt_strategy"):
+                        plan["strategy"] = str(payload["debt_strategy"]).strip().lower()
+                        changed_plan = True
+                    if changed_plan:
+                        db.update_settings({"payoff_plan_json": json.dumps(plan)})
+                        synced_extras.append("Forecast payoff plan")
+            except Exception:
+                pass
+            return {"ok": True, "profile_updated": True, "profile": res, "also_synced": synced_extras}
         if act == "add_debt":
             res = db.add_debt(payload)
             return {"ok": True, "debt": res}
@@ -362,6 +391,34 @@ def cancel_pending_action(db: FinanceDB, action_id: int) -> Dict[str, Any]:
         return {"ok": False, "error": f"Action #{action_id} is already {pa['status']}.", "action": pa}
     updated = db.resolve_pending_action(action_id, "cancelled", json.dumps({"cancelled": True}))
     return {"ok": True, "action": updated}
+
+
+def confirm_all_pending_actions(db: FinanceDB, action_ids: Optional[List[int]] = None) -> Dict[str, Any]:
+    """Confirm and execute a batch of pending actions (or all open pending actions) in chronological order."""
+    pending = list(reversed(db.list_pending_actions(status="pending", limit=30)))
+    id_filter = {int(x) for x in action_ids} if action_ids else None
+    targets = [p for p in pending if id_filter is None or int(p["id"]) in id_filter]
+    results = []
+    ok_count = 0
+    for p in targets:
+        r = execute_confirmed_action(db, int(p["id"]))
+        results.append(r)
+        if r.get("ok"):
+            ok_count += 1
+    return {"ok": ok_count == len(targets) and len(targets) > 0, "confirmed_count": ok_count, "results": results}
+
+
+def cancel_all_pending_actions(db: FinanceDB, action_ids: Optional[List[int]] = None) -> Dict[str, Any]:
+    """Cancel a batch of pending actions (or all open pending actions)."""
+    pending = db.list_pending_actions(status="pending", limit=30)
+    id_filter = {int(x) for x in action_ids} if action_ids else None
+    targets = [p for p in pending if id_filter is None or int(p["id"]) in id_filter]
+    count = 0
+    for p in targets:
+        r = cancel_pending_action(db, int(p["id"]))
+        if r.get("ok"):
+            count += 1
+    return {"ok": True, "cancelled_count": count}
 
 
 def _call_gemini_with_tools(
@@ -493,18 +550,21 @@ def run_coach_agent(
     for _step in range(6):
         body, err = None, ""
         used_model = model
-        for cand in model_candidates:
+        for cand in list(model_candidates):
             # Only pass thinking_level to Gemini 4 / 3-pro models that support it
             cand_thinking = thinking_level if cand.startswith("gemini-4") else "AUTO"
             body, err = _call_gemini_with_tools(
-                api_key, cand, system_prompt, contents, thinking_level=cand_thinking, timeout=35.0
+                api_key, cand, system_prompt, contents, thinking_level=cand_thinking, timeout=22.0
             )
             if body and not err:
                 used_model = cand
                 model = cand
+                # Keep the healthy model FIRST for subsequent tool steps so we never re-hit a slow/429 model!
+                if model_candidates[0] != cand:
+                    model_candidates = [cand] + [m for m in model_candidates if m != cand]
                 break
             if err and ("503" in err or "429" in err or "404" in err or "timed out" in err.lower() or "high demand" in err.lower()):
-                time.sleep(0.5)
+                time.sleep(0.3)
                 continue
             break
 
@@ -664,7 +724,12 @@ def run_coach_agent(
 
         contents.append({"role": "user", "parts": response_parts})
 
-    return "Completed analysis.", model, {
+    if staged_actions:
+        summary_lines = "\n".join(f"- {a['summary']}" for a in staged_actions)
+        fallback_msg = f"I've staged the following change(s) for your confirmation:\n\n{summary_lines}\n\nTap **Confirm** below to apply, or **Cancel** to discard."
+    else:
+        fallback_msg = "Completed analysis."
+    return fallback_msg, model, {
         "tool_steps": tool_steps,
         "visualizations": visualizations,
         "pending_actions": staged_actions,

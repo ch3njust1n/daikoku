@@ -854,26 +854,45 @@
 
   function renderAgent() {
     const actionMap = new Map((state.pendingActions || []).map((a) => [Number(a.id), a]));
-    const renderedActionIds = new Set();
 
-    const renderActionCard = (a) => {
+    const renderResolvedPill = (a) => {
       const live = actionMap.get(Number(a.id)) || a;
-      renderedActionIds.add(Number(live.id));
       const status = live.status || "pending";
-      const badgeHtml = status === "confirmed"
-        ? `<span class="rm-badge rm-badge-green">Confirmed ✓</span>`
-        : status === "cancelled"
-          ? `<span class="rm-badge">Cancelled</span>`
-          : status === "failed"
-            ? `<span class="rm-badge rm-badge-red">Failed</span>`
-            : `<span class="rm-badge rm-badge-amber">Confirm Required</span>`;
-      const btns = status === "pending" ? `
-        <div style="display:flex;gap:8px;margin-top:9px;">
-          <button class="rm-btn-pill rm-btn-primary btn-confirm-action" data-action-id="${live.id}" style="padding:6px 12px;font-size:12px;">Confirm &amp; Apply</button>
-          <button class="rm-btn-pill btn-cancel-action" data-action-id="${live.id}" style="padding:6px 12px;font-size:12px;">Cancel</button>
-        </div>` : "";
-      return `<div class="rm-confirm-card ${esc(status)}"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><span style="font-size:12.5px;font-weight:600;color:#f8fafc;">${esc(live.summary)}</span>${badgeHtml}</div><div class="rm-muted" style="font-size:11px;margin-top:3px;">${esc(live.action)} • #${live.id}</div>${btns}</div>`;
+      if (status === "pending") return "";
+      const color = status === "confirmed" ? "#34d399" : status === "failed" ? "#fb7185" : "#94a3b8";
+      const icon = status === "confirmed" ? "✓ Confirmed" : status === "failed" ? "✕ Failed" : "✕ Cancelled";
+      return `<div style="margin-top:6px;font-size:11.5px;color:${color};opacity:0.9;">${icon}: ${esc(live.summary)}</div>`;
     };
+
+    const openPending = (state.pendingActions || [])
+      .filter((a) => a.status === "pending")
+      .sort((a, b) => Number(a.id) - Number(b.id));
+
+    const groupedPendingCard = openPending.length ? (() => {
+      const n = openPending.length;
+      const idsAttr = openPending.map((a) => a.id).join(",");
+      const rows = openPending.map((a) => `
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:6px 0;${n > 1 ? "border-bottom:1px solid rgba(255,255,255,0.06);" : ""}">
+          <div>
+            <div style="font-size:13px;font-weight:600;color:#f8fafc;">${n > 1 ? "• " : ""}${esc(a.summary)}</div>
+            <div class="rm-muted" style="font-size:11px;margin-top:2px;">${esc(a.action)} • #${a.id}</div>
+          </div>
+          ${n > 1 ? `<button class="rm-icon-btn btn-cancel-action" data-action-id="${a.id}" title="Skip this change" style="width:24px;height:24px;font-size:12px;">✕</button>` : ""}
+        </div>`).join("");
+      const busyDis = (state.busy || state.remoteAgentTyping) ? "disabled" : "";
+      return `
+        <div class="rm-confirm-card pending" style="max-width:78%;align-self:flex-start;width:100%;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <span style="font-size:11px;font-weight:700;letter-spacing:0.06em;color:#fbbf24;">${n > 1 ? `CONFIRM ${n} CHANGES` : "CONFIRM CHANGE"}</span>
+            <span class="rm-badge rm-badge-amber">Review Required</span>
+          </div>
+          ${rows}
+          <div style="display:flex;gap:8px;margin-top:10px;">
+            <button class="rm-btn-pill rm-btn-primary" id="btn-confirm-all-actions" data-action-ids="${idsAttr}" ${busyDis} style="padding:7px 14px;font-size:12px;">${n > 1 ? `Confirm All (${n})` : "Confirm &amp; Apply"}</button>
+            <button class="rm-btn-pill" id="btn-cancel-all-actions" data-action-ids="${idsAttr}" ${busyDis} style="padding:7px 14px;font-size:12px;">${n > 1 ? "Cancel All" : "Cancel"}</button>
+          </div>
+        </div>`;
+    })() : "";
 
     const bubbles = (state.chatMessages || []).map((m, idx) => {
       let artifacts = { tool_steps: [], visualizations: [], pending_actions: [] };
@@ -910,19 +929,13 @@
           <iframe class="rm-viz-iframe" sandbox="allow-scripts" style="height:${Math.max(220, Math.min(680, Number(v.height) || 380))}px;" srcdoc="${esc(v.html)}"></iframe>
         </div>
       `).join("");
-      const actionsHtml = staged.map(renderActionCard).join("");
+      const resolvedHtml = staged.map(renderResolvedPill).join("");
 
       if (m.role === "user") {
         return `<div class="rm-chat-bubble user">${quoteBlock}${renderChatMarkdown(body)}${metaRow}</div>`;
       }
-      return `<div style="align-self:flex-start;max-width:${vizs.length ? "96%" : "78%"};width:${vizs.length ? "100%" : "auto"};">${chipsHtml}<div class="rm-chat-bubble assistant" style="max-width:100%;">${quoteBlock}${renderChatMarkdown(body)}${metaRow}</div>${actionsHtml}${vizHtml}</div>`;
+      return `<div style="align-self:flex-start;max-width:${vizs.length ? "96%" : "78%"};width:${vizs.length ? "100%" : "auto"};">${chipsHtml}<div class="rm-chat-bubble assistant" style="max-width:100%;">${quoteBlock}${renderChatMarkdown(body)}${metaRow}</div>${resolvedHtml}${vizHtml}</div>`;
     }).join("");
-
-    // Show any pending actions not yet attached to a message bubble
-    const orphanPending = (state.pendingActions || [])
-      .filter((a) => a.status === "pending" && !renderedActionIds.has(Number(a.id)))
-      .map(renderActionCard)
-      .join("");
 
     const audioBar = state.speechState !== "idle" ? `
       <div class="rm-audio-bar">
@@ -955,7 +968,7 @@
 
         <div class="rm-chat-list" id="chat-list">
           ${bubbles || `<div class="rm-muted">Ask anything — query your spending via SQL, run Python simulations, optimize debt payoff, visualize cash flow, or ask me to add/edit/remove data (I'll always confirm first).</div>`}
-          ${orphanPending}
+          ${groupedPendingCard}
           ${(state.busy || state.remoteAgentTyping) ? `<div class="rm-chat-bubble assistant"><div class="rm-typing-dots"><span></span><span></span><span></span></div></div>` : ""}
         </div>
 
@@ -1243,8 +1256,9 @@
         state.chatMessages.push({ role: "user", content: finalMsg, created_at: new Date().toISOString() });
         inp.value = "";
         render();
+        const clientMsgId = (crypto && crypto.randomUUID) ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         try {
-          const res = await api("/api/chat", { method: "POST", body: JSON.stringify({ message: finalMsg }) });
+          const res = await api("/api/chat", { method: "POST", body: JSON.stringify({ message: finalMsg, client_msg_id: clientMsgId }) });
           state.chatMessages = res.messages || state.chatMessages;
           if (res.pending_actions) state.pendingActions = res.pending_actions;
           if (res.snapshot) state.snap = res.snapshot;
@@ -1259,24 +1273,43 @@
     }));
     document.getElementById("btn-audio-pause")?.addEventListener("click", togglePauseDesktopSpeech);
     document.getElementById("btn-audio-stop")?.addEventListener("click", stopDesktopSpeech);
-    document.querySelectorAll(".btn-confirm-action").forEach((b) => b.addEventListener("click", async () => {
-      const aid = Number(b.dataset.actionId);
-      b.disabled = true;
+    document.getElementById("btn-confirm-all-actions")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const ids = String(btn.dataset.actionIds || "").split(",").map(Number).filter((x) => x > 0);
+      btn.disabled = true;
       try {
-        const res = await api(`/api/agent/actions/${aid}/confirm`, { method: "POST", body: "{}" });
+        const res = await api("/api/agent/actions/confirm-all", { method: "POST", body: JSON.stringify({ ids }) });
         if (res.pending_actions) state.pendingActions = res.pending_actions;
-        if (res.snapshot) state.snap = res.snapshot;
-        toast("Change confirmed and applied!");
+        if (res.snapshot) {
+          state.snap = res.snapshot;
+          if (res.snapshot.profile) {
+            state.forecastParams.est_rent = res.snapshot.profile.candidate_rent ?? state.forecastParams.est_rent;
+            state.forecastParams.est_utilities = res.snapshot.profile.utilities_monthly ?? state.forecastParams.est_utilities;
+            state.forecastParams.strategy = res.snapshot.profile.debt_strategy || state.forecastParams.strategy;
+          }
+        }
+        toast(ids.length > 1 ? `Confirmed & applied ${res.confirmed_count || ids.length} changes!` : "Change confirmed and applied!");
         render();
-      } catch (err) { toast(err.message); b.disabled = false; }
-    }));
+      } catch (err) { toast(err.message); btn.disabled = false; }
+    });
+    document.getElementById("btn-cancel-all-actions")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const ids = String(btn.dataset.actionIds || "").split(",").map(Number).filter((x) => x > 0);
+      btn.disabled = true;
+      try {
+        const res = await api("/api/agent/actions/cancel-all", { method: "POST", body: JSON.stringify({ ids }) });
+        if (res.pending_actions) state.pendingActions = res.pending_actions;
+        toast(ids.length > 1 ? "Cancelled proposed changes" : "Proposed change cancelled");
+        render();
+      } catch (err) { toast(err.message); btn.disabled = false; }
+    });
     document.querySelectorAll(".btn-cancel-action").forEach((b) => b.addEventListener("click", async () => {
       const aid = Number(b.dataset.actionId);
       b.disabled = true;
       try {
         const res = await api(`/api/agent/actions/${aid}/cancel`, { method: "POST", body: "{}" });
         if (res.pending_actions) state.pendingActions = res.pending_actions;
-        toast("Proposed change cancelled");
+        toast("Skipped proposed change");
         render();
       } catch (err) { toast(err.message); b.disabled = false; }
     }));

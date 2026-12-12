@@ -148,6 +148,67 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
         pullToSyncWithServer()
     }
 
+    fun confirmAllPendingActions(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = db.getSettings()
+            if (s.cdcServerUrl.isBlank()) return@launch
+            _busy.value = true
+            try {
+                val payload = JSONObject().put("ids", JSONArray(ids)).toString()
+                val res = ServerClient.request(
+                    settings = s,
+                    pathWithQuery = "/api/agent/actions/confirm-all",
+                    method = "POST",
+                    jsonBody = payload,
+                    connectTimeoutMs = 6_000,
+                    readTimeoutMs = 20_000,
+                )
+                val resp = runCatching { JSONObject(res.body) }.getOrElse { JSONObject() }
+                if (resp.has("pending_actions")) {
+                    _pendingActions.value = parsePendingActions(resp.optJSONArray("pending_actions"))
+                }
+                val confirmed = resp.optInt("confirmed_count", 0)
+                if (confirmed > 0) {
+                    _message.value = if (confirmed > 1) "Applied $confirmed changes!" else "Change confirmed & applied!"
+                    pullToSyncWithServer()
+                } else {
+                    _message.value = resp.optString("error", "Could not apply changes (HTTP ${res.code})")
+                }
+            } catch (e: Exception) {
+                _message.value = "Confirm failed: ${e.message}"
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun cancelAllPendingActions(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = db.getSettings()
+            if (s.cdcServerUrl.isBlank()) return@launch
+            try {
+                val payload = JSONObject().put("ids", JSONArray(ids)).toString()
+                val res = ServerClient.request(
+                    settings = s,
+                    pathWithQuery = "/api/agent/actions/cancel-all",
+                    method = "POST",
+                    jsonBody = payload,
+                    connectTimeoutMs = 6_000,
+                    readTimeoutMs = 10_000,
+                )
+                if (res.isSuccess) {
+                    val resp = JSONObject(res.body)
+                    if (resp.has("pending_actions")) {
+                        _pendingActions.value = parsePendingActions(resp.optJSONArray("pending_actions"))
+                    }
+                    _message.value = if (ids.size > 1) "Cancelled proposed changes." else "Proposed change cancelled."
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
     fun confirmPendingAction(actionId: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             val s = db.getSettings()
@@ -627,7 +688,8 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
 
     fun sendChat(prompt: String, autoSpeak: Boolean) {
         val clean = prompt.trim()
-        if (clean.isBlank()) return
+        if (clean.isBlank() || _busy.value) return
+        val clientMsgId = java.util.UUID.randomUUID().toString()
         viewModelScope.launch(Dispatchers.IO) {
             _busy.value = true
             try {
@@ -642,14 +704,18 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                 var handledByServer = false
                 if (baseUrl.isNotBlank()) {
                     try {
-                        val reqJson = JSONObject().put("message", clean).toString()
+                        val reqJson = JSONObject()
+                            .put("message", clean)
+                            .put("client_msg_id", clientMsgId)
+                            .toString()
                         val res = ServerClient.request(
                             settings = settings,
                             pathWithQuery = "/api/chat",
                             method = "POST",
                             jsonBody = reqJson,
                             connectTimeoutMs = 6_000,
-                            readTimeoutMs = 90_000,
+                            readTimeoutMs = 120_000,
+                            retryOnReadTimeout = false,
                         )
                         if (res.isSuccess) {
                             val resp = JSONObject(res.body)

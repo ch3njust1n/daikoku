@@ -22,7 +22,13 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from analytics import run_spending_analytics
-from coach_agent import cancel_pending_action, execute_confirmed_action, run_coach_agent
+from coach_agent import (
+    cancel_all_pending_actions,
+    cancel_pending_action,
+    confirm_all_pending_actions,
+    execute_confirmed_action,
+    run_coach_agent,
+)
 from db import DEFAULT_DB_PATH, FinanceDB, infer_category
 from email_scraper import parse_card_alert_email, sync_imap_mailbox
 from finance_engine import (
@@ -47,6 +53,63 @@ STATIC_DIR = os.path.join(BASE_DIR, "static")
 
 _AGENT_TYPING_LOCK = threading.Lock()
 _ACTIVE_AGENT_RUNS = 0
+_RECENT_CHAT_IDS: Dict[str, float] = {}
+_RECENT_CHAT_TEXTS: Dict[str, float] = {}
+
+
+def _is_duplicate_chat_request(client_msg_id: str, user_msg: str, db: FinanceDB) -> bool:
+    """Prevent duplicate user chat messages from retries, failovers, or double-taps."""
+    now = time.time()
+    db_scope = str(getattr(db, "db_path", "default"))
+    norm_text = " ".join(user_msg.split()).strip().lower()
+    text_key = f"{db_scope}|{norm_text}"
+    id_key = f"{db_scope}|{client_msg_id}" if client_msg_id else ""
+
+    with _AGENT_TYPING_LOCK:
+        # Prune entries older than 5 minutes
+        for k in [k for k, ts in _RECENT_CHAT_IDS.items() if now - ts > 300.0]:
+            _RECENT_CHAT_IDS.pop(k, None)
+        for k in [k for k, ts in _RECENT_CHAT_TEXTS.items() if now - ts > 180.0]:
+            _RECENT_CHAT_TEXTS.pop(k, None)
+
+        if id_key and id_key in _RECENT_CHAT_IDS:
+            return True
+
+        # Guard against concurrent double-tap or retry of the exact same prompt
+        last_text_ts = _RECENT_CHAT_TEXTS.get(text_key)
+        if last_text_ts is not None:
+            age = now - last_text_ts
+            # Always block rapid double-tap (< 8s), or longer identical prompts within 120s
+            if age < 8.0 or (len(norm_text) >= 16 and age < 120.0):
+                return True
+
+        if id_key:
+            _RECENT_CHAT_IDS[id_key] = now
+        _RECENT_CHAT_TEXTS[text_key] = now
+
+    # Also check persisted chat history (survives server restarts)
+    recent = db.list_chat_messages(limit=6)
+    if recent:
+        # Block identical unanswered prompt within 120s
+        last_msg = recent[-1]
+        if last_msg.get("role") == "user" and " ".join(str(last_msg.get("content") or "").split()).strip().lower() == norm_text:
+            try:
+                last_ts = datetime.fromisoformat(str(last_msg.get("created_at") or "").replace(" ", "T"))
+                if abs((datetime.now() - last_ts).total_seconds()) < 120.0:
+                    return True
+            except Exception:
+                pass
+        # Block identical longer prompt even if assistant just replied (< 120s)
+        if len(norm_text) >= 16:
+            last_user = next((m for m in reversed(recent) if m.get("role") == "user"), None)
+            if last_user and " ".join(str(last_user.get("content") or "").split()).strip().lower() == norm_text:
+                try:
+                    last_ts = datetime.fromisoformat(str(last_user.get("created_at") or "").replace(" ", "T"))
+                    if abs((datetime.now() - last_ts).total_seconds()) < 120.0:
+                        return True
+                except Exception:
+                    pass
+    return False
 
 
 def _set_agent_run_delta(delta: int) -> None:
@@ -678,8 +741,21 @@ def make_handler(db: FinanceDB, server_port: int):
 
                 if path == "/api/chat":
                     user_msg = str(body.get("message") or "").strip()
+                    client_msg_id = str(body.get("client_msg_id") or "").strip()
                     if not user_msg:
                         return self._send_json({"error": "Message cannot be empty"}, status=400)
+                    if _is_duplicate_chat_request(client_msg_id, user_msg, db):
+                        msgs = db.list_chat_messages(limit=80)
+                        last_asst = next((m for m in reversed(msgs) if m.get("role") == "assistant"), None)
+                        return self._send_json(
+                            {
+                                "deduplicated": True,
+                                "reply": last_asst,
+                                "messages": msgs,
+                                "pending_actions": db.list_pending_actions(limit=30),
+                                "snapshot": build_full_snapshot(db, server_port),
+                            }
+                        )
                     history = db.list_chat_messages(limit=20)
                     _set_agent_run_delta(1)
                     try:
@@ -705,6 +781,28 @@ def make_handler(db: FinanceDB, server_port: int):
                             "messages": db.list_chat_messages(limit=80),
                             "pending_actions": db.list_pending_actions(limit=30),
                             "snapshot": build_full_snapshot(db, server_port),
+                        }
+                    )
+
+                if path == "/api/agent/actions/confirm-all":
+                    ids = body.get("ids") if isinstance(body.get("ids"), list) else None
+                    res = confirm_all_pending_actions(db, ids)
+                    return self._send_json(
+                        {
+                            **res,
+                            "pending_actions": db.list_pending_actions(limit=30),
+                            "snapshot": build_full_snapshot(db, server_port),
+                        },
+                        status=200 if res.get("confirmed_count", 0) > 0 else 400,
+                    )
+
+                if path == "/api/agent/actions/cancel-all":
+                    ids = body.get("ids") if isinstance(body.get("ids"), list) else None
+                    res = cancel_all_pending_actions(db, ids)
+                    return self._send_json(
+                        {
+                            **res,
+                            "pending_actions": db.list_pending_actions(limit=30),
                         }
                     )
 
