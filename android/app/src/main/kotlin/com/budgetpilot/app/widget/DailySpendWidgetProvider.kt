@@ -37,6 +37,21 @@ class DailySpendWidgetProvider : AppWidgetProvider() {
         }
     }
 
+    override fun onAppWidgetOptionsChanged(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetId: Int,
+        newOptions: android.os.Bundle?,
+    ) {
+        super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
+        updateSingle(context, appWidgetManager, appWidgetId)
+    }
+
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        updateAll(context)
+    }
+
     companion object {
         fun updateAll(context: Context) {
             val mgr = AppWidgetManager.getInstance(context)
@@ -92,9 +107,13 @@ class DailySpendWidgetProvider : AppWidgetProvider() {
             usedFraction: Float,
             isAtLimit: Boolean,
         ): Bitmap {
-            val size = 480
-            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            // 320x320 ARGB_8888 = ~409 KB (comfortably under Android's 1 MB Binder IPC RemoteViews limit)
+            val bmpSize = 320
+            val size = 480f
+            val bmp = Bitmap.createBitmap(bmpSize, bmpSize, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
+            val scaleFactor = bmpSize / size
+            canvas.scale(scaleFactor, scaleFactor)
             val cx = size / 2f
             val cy = size / 2f
             val outerRadius = size / 2f - 10f
