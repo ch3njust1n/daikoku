@@ -53,12 +53,18 @@ def run_financial_forecast(
     est_savings: float = 0.0,
     est_invest: float = 0.0,
     custom_items: Optional[List[Dict[str, Any]]] = None,
+    # Company equity (affects Net Worth ONLY, never debt payoff)
+    equity_shares: float = 0.0,
+    equity_share_price: float = 0.0,
 ) -> Dict[str, Any]:
     years = max(1, min(15, int(years)))
     months = years * 12
     trials = max(80, min(1000, int(trials)))
     clean_strategy = "snowball" if (strategy or "").lower().strip() == "snowball" else "avalanche"
     lump_sum_val = max(0.0, float(lump_sum or 0.0))
+    eq_shares_v = max(0.0, float(equity_shares or 0.0))
+    eq_price_v = max(0.0, float(equity_share_price or 0.0))
+    equity_val = eq_shares_v * eq_price_v
 
     profile = snapshot.get("profile") or {}
     paycheck = snapshot.get("paycheck") or {}
@@ -168,10 +174,10 @@ def run_financial_forecast(
 
         cards_done_m = 0 if not any(d["category"] == "Credit Card" and d["balance"] > 0.01 for d in debts) else None
         all_done_m = 0 if sum(d["balance"] for d in debts) <= 0.01 else None
-        zero_nw_m = 0 if (inv + cash_sav - sum(d["balance"] for d in debts)) >= 0 else None
-        hk_m = 0 if (inv + cash_sav - sum(d["balance"] for d in debts)) >= 100_000 else None
+        zero_nw_m = 0 if (inv + cash_sav + equity_val - sum(d["balance"] for d in debts)) >= 0 else None
+        hk_m = 0 if (inv + cash_sav + equity_val - sum(d["balance"] for d in debts)) >= 100_000 else None
 
-        nw_paths[0].append(inv + cash_sav - sum(d["balance"] for d in debts))
+        nw_paths[0].append(inv + cash_sav + equity_val - sum(d["balance"] for d in debts))
         debt_paths[0].append(sum(d["balance"] for d in debts))
         inv_paths[0].append(inv)
         cash_paths[0].append(cash_sav)
@@ -214,7 +220,7 @@ def run_financial_forecast(
             cur_cards = sum(d["balance"] for d in debts if d["category"] == "Credit Card")
 
             scale = deflator if real_dollars else 1.0
-            adj_nw = (inv + cash_sav - cur_debt) / scale
+            adj_nw = (inv + cash_sav + equity_val - cur_debt) / scale
             adj_debt = cur_debt / scale
             adj_inv = inv / scale
             adj_cash = cash_sav / scale
@@ -475,6 +481,9 @@ def run_financial_forecast(
             "est_other_living": round(other_v, 2),
             "est_savings": round(savings_v, 2),
             "est_invest": round(invest_v, 2),
+            "equity_shares": round(eq_shares_v, 2),
+            "equity_share_price": round(eq_price_v, 2),
+            "equity_value": round(equity_val, 2),
             "custom_items": clean_custom,
             "monthly_net_pay": round(base_monthly_net, 2),
             "cashflow_surplus": round(cashflow_surplus, 2),

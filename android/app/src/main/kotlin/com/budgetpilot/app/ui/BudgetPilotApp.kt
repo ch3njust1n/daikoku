@@ -282,6 +282,7 @@ fun BudgetPilotApp(
                 when (selectedTab) {
                     0 -> OverviewScreen(
                         snap = current,
+                        savedPayoffPlan = savedPayoffPlan,
                         isBusy = isBusy,
                         onGenerateSummary = { viewModel.generateDailySummary(pushNotification = false) },
                         onSpeakText = onSpeak,

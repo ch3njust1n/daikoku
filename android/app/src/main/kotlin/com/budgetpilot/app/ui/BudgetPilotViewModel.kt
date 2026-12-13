@@ -138,6 +138,8 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
             estOtherLiving = obj.optDouble("est_other_living", 600.0).takeIf { !it.isNaN() } ?: 600.0,
             estSavings = obj.optDouble("est_savings", 400.0).takeIf { !it.isNaN() } ?: 400.0,
             estInvest = obj.optDouble("est_invest", 300.0).takeIf { !it.isNaN() } ?: 300.0,
+            equityShares = obj.optDouble("equity_shares", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0,
+            equitySharePrice = obj.optDouble("equity_share_price", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0,
             lumpSum = obj.optDouble("lump_sum", 0.0).takeIf { !it.isNaN() } ?: 0.0,
             years = obj.optInt("years", 5).coerceIn(3, 10),
             expectedReturnPct = obj.optDouble("expected_return_pct", 8.0).takeIf { !it.isNaN() } ?: 8.0,
@@ -934,6 +936,8 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                 put("est_other_living", plan.estOtherLiving)
                 put("est_savings", plan.estSavings)
                 put("est_invest", plan.estInvest)
+                put("equity_shares", plan.equityShares)
+                put("equity_share_price", plan.equitySharePrice)
                 put("lump_sum", plan.lumpSum)
                 put("years", plan.years)
                 put("expected_return_pct", plan.expectedReturnPct)

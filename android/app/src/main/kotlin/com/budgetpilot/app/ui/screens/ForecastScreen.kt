@@ -56,6 +56,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.budgetpilot.app.data.CustomEstimateItem
@@ -204,6 +205,7 @@ private fun runMobileForecast(
     estInvest: Double,
     customTotal: Double,
     lumpSum: Double,
+    equityValue: Double = 0.0,
     expectedReturnPct: Double,
     inflationPct: Double,
     realDollars: Boolean,
@@ -420,10 +422,10 @@ private fun runMobileForecast(
 
         var cDone: Int? = if (bals.indices.none { isCard[it] && bals[it] > 0.01 }) 0 else null
         var dDone: Int? = if (bals.sum() <= 0.01) 0 else null
-        var zDone: Int? = if (inv - bals.sum() >= 0.0) 0 else null
-        var hkDone: Int? = if (inv - bals.sum() >= 100_000.0) 0 else null
+        var zDone: Int? = if (inv + equityValue - bals.sum() >= 0.0) 0 else null
+        var hkDone: Int? = if (inv + equityValue - bals.sum() >= 100_000.0) 0 else null
 
-        nwSamples[0][t] = inv - bals.sum()
+        nwSamples[0][t] = inv + equityValue - bals.sum()
         invSamples[0][t] = inv
         debtSamples[0][t] = bals.sum()
 
@@ -455,7 +457,7 @@ private fun runMobileForecast(
             val curDebt = bals.sum()
             val curCards = bals.indices.sumOf { if (isCard[it]) bals[it] else 0.0 }
             val scale = if (realDollars) deflator else 1.0
-            val adjNw = (inv + cashSav - curDebt) / scale
+            val adjNw = (inv + cashSav + equityValue - curDebt) / scale
 
             nwSamples[m][t] = adjNw
             invSamples[m][t] = inv / scale
@@ -626,6 +628,13 @@ fun ForecastSectionContent(
     var estInvest by remember {
         mutableFloatStateOf((savedPayoffPlan?.estInvest ?: 300.0).toFloat().coerceIn(0f, 2500f))
     }
+    var equitySharesText by remember {
+        val sh = savedPayoffPlan?.equityShares ?: 0.0
+        mutableStateOf(if (sh > 0.0) (if (sh == sh.toLong().toDouble()) sh.toLong().toString() else sh.toString()) else "")
+    }
+    var equitySharePrice by remember {
+        mutableFloatStateOf((savedPayoffPlan?.equitySharePrice ?: 0.0).toFloat().coerceIn(0f, 250f))
+    }
     var lumpSum by remember {
         mutableFloatStateOf((savedPayoffPlan?.lumpSum ?: 0.0).toFloat().coerceIn(0f, 15000f))
     }
@@ -657,6 +666,10 @@ fun ForecastSectionContent(
         estOther = sp.estOtherLiving.toFloat().coerceIn(0f, 2000f)
         estSavings = sp.estSavings.toFloat().coerceIn(0f, 2500f)
         estInvest = sp.estInvest.toFloat().coerceIn(0f, 2500f)
+        equitySharesText = if (sp.equityShares > 0.0) {
+            if (sp.equityShares == sp.equityShares.toLong().toDouble()) sp.equityShares.toLong().toString() else sp.equityShares.toString()
+        } else ""
+        equitySharePrice = sp.equitySharePrice.toFloat().coerceIn(0f, 250f)
         lumpSum = sp.lumpSum.toFloat().coerceIn(0f, 15000f)
         expectedReturn = sp.expectedReturnPct.toFloat().coerceIn(3f, 14f)
         inflationPct = sp.inflationPct.toFloat().coerceIn(1f, 6f)
@@ -672,11 +685,13 @@ fun ForecastSectionContent(
     var debtMin by remember { mutableStateOf("") }
 
     val customTotal = customItems.sumOf { it.second }
+    val equityShares = (equitySharesText.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+    val equityValue = equityShares * equitySharePrice.toDouble()
 
     val fc = remember(
         snap.debts, snap.investments, snap.profile, years, strategy, grossAnnual,
         estRent, estFood, estUtilities, estOther, estSavings, estInvest,
-        customTotal, lumpSum, expectedReturn, inflationPct, realDollars,
+        customTotal, lumpSum, equityValue, expectedReturn, inflationPct, realDollars,
     ) {
         runMobileForecast(
             snap = snap,
@@ -691,6 +706,7 @@ fun ForecastSectionContent(
             estInvest = estInvest.toDouble(),
             customTotal = customTotal,
             lumpSum = lumpSum.toDouble(),
+            equityValue = equityValue,
             expectedReturnPct = expectedReturn.toDouble(),
             inflationPct = inflationPct.toDouble(),
             realDollars = realDollars,
@@ -1100,6 +1116,51 @@ fun ForecastSectionContent(
             EstimateSliderRow("One-Time Lump Sum", lumpSum, 0f..15000f, 500f, suffix = "") { lumpSum = it }
 
             HorizontalDivider(color = BorderHairline, modifier = Modifier.padding(vertical = 10.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text("Company Equity", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = InkPrimary)
+                    Text("Affects Net Worth only", style = MaterialTheme.typography.labelSmall, color = InkSecondary)
+                }
+                Text(
+                    fmtMoney(equityValue),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFA78BFA),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = equitySharesText,
+                onValueChange = { equitySharesText = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                label = { Text("Total Shares") },
+                placeholder = { Text("e.g. 10000") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            Column(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Value / Share", style = MaterialTheme.typography.bodySmall, color = InkSecondary)
+                    Text(
+                        "$${"%.2f".format(equitySharePrice)}/sh",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFA78BFA),
+                    )
+                }
+                Slider(
+                    value = equitySharePrice,
+                    onValueChange = { equitySharePrice = (round(it / 0.5f) * 0.5f).coerceIn(0f, 250f) },
+                    valueRange = 0f..250f,
+                )
+            }
+
+            HorizontalDivider(color = BorderHairline, modifier = Modifier.padding(vertical = 10.dp))
             Text("Custom monthly estimates", style = MaterialTheme.typography.labelSmall, color = InkSecondary)
             Spacer(Modifier.height(6.dp))
             customItems.forEachIndexed { idx, (label, amt) ->
@@ -1160,6 +1221,8 @@ fun ForecastSectionContent(
                             estOtherLiving = estOther.toDouble(),
                             estSavings = estSavings.toDouble(),
                             estInvest = estInvest.toDouble(),
+                            equityShares = equityShares,
+                            equitySharePrice = equitySharePrice.toDouble(),
                             lumpSum = lumpSum.toDouble(),
                             years = years,
                             expectedReturnPct = expectedReturn.toDouble(),
@@ -1229,21 +1292,39 @@ private fun GpForecastCanvas(
     var scrubMonth by remember(tl.size, isDebtMode) { mutableStateOf<Int?>(null) }
 
     Column {
-        // Live scrub readout card when user touches/drags on the GP plot
+        // Fixed-height scrub readout slot — never expands or shifts layout while scrubbing
         val activePt = scrubMonth?.let { m -> tl.getOrNull(m.coerceIn(0, tl.lastIndex)) }
-        if (activePt != null) {
-            val activeEvents = eventsByMonth[activePt.month].orEmpty()
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = Color(0xFF0E1117),
-                border = BorderStroke(1.dp, BorderHairline),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 8.dp),
-            ) {
+        val activeEvents = activePt?.let { eventsByMonth[it.month].orEmpty() }.orEmpty()
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = Color(0xFF0E1117),
+            border = BorderStroke(1.dp, BorderHairline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp)
+                .height(92.dp),
+        ) {
+            if (activePt == null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        "Drag or tap chart to inspect monthly debt, net worth & payoff events",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else {
                 Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1255,11 +1336,13 @@ private fun GpForecastCanvas(
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = InkPrimary,
+                            maxLines = 1,
                         )
                         Text(
                             "Tap to clear",
                             style = MaterialTheme.typography.labelSmall,
                             color = InkSecondary,
+                            maxLines = 1,
                             modifier = Modifier.clickable { scrubMonth = null },
                         )
                     }
@@ -1272,27 +1355,47 @@ private fun GpForecastCanvas(
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.SemiBold,
                             color = AlertRed,
+                            maxLines = 1,
                         )
                         Text(
                             "Net Worth: ${fmtMoney(activePt.gpNwMean)}",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.SemiBold,
                             color = if (activePt.gpNwMean >= 0) Color(0xFF34D399) else InkPrimary,
+                            maxLines = 1,
                         )
                     }
-                    if (activeEvents.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            activeEvents.forEach { ev ->
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Box(Modifier.size(7.dp).clip(CircleShape).background(ev.color))
-                                    Text(
-                                        ev.label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = ev.color,
-                                    )
-                                }
+                    // Fixed single-line event slot (always reserves space even when empty)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(20.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        val firstEv = activeEvents.firstOrNull()
+                        if (firstEv != null) {
+                            val extraCount = activeEvents.size - 1
+                            val evLabel = if (extraCount > 0) "${firstEv.label} (+$extraCount more)" else firstEv.label
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(Modifier.size(7.dp).clip(CircleShape).background(firstEv.color))
+                                Text(
+                                    evLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = firstEv.color,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
+                        } else {
+                            Text(
+                                " ",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                            )
                         }
                     }
                 }

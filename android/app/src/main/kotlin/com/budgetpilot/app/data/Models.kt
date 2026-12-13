@@ -349,6 +349,8 @@ data class SavedPayoffPlan(
     val estOtherLiving: Double = 600.0,
     val estSavings: Double = 400.0,
     val estInvest: Double = 300.0,
+    val equityShares: Double = 0.0,
+    val equitySharePrice: Double = 0.0,
     val lumpSum: Double = 0.0,
     val years: Int = 5,
     val expectedReturnPct: Double = 8.0,

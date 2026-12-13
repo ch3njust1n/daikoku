@@ -25,6 +25,8 @@
       est_other_living: 600,
       est_savings: 400,
       est_invest: 300,
+      equity_shares: 0,
+      equity_share_price: 0,
       custom_items: [],
       lump_sum: 0,
       expected_return_pct: 8.0,
@@ -226,6 +228,8 @@
           est_other_living: sp.est_other_living ?? state.forecastParams.est_other_living,
           est_savings: sp.est_savings ?? state.forecastParams.est_savings,
           est_invest: sp.est_invest ?? state.forecastParams.est_invest,
+          equity_shares: sp.equity_shares ?? state.forecastParams.equity_shares ?? 0,
+          equity_share_price: sp.equity_share_price ?? state.forecastParams.equity_share_price ?? 0,
           custom_items: sp.custom_items || [],
           lump_sum: sp.lump_sum ?? 0,
           years: sp.years ?? 5,
@@ -336,6 +340,8 @@
                 est_other_living: sp.est_other_living ?? state.forecastParams.est_other_living,
                 est_savings: sp.est_savings ?? state.forecastParams.est_savings,
                 est_invest: sp.est_invest ?? state.forecastParams.est_invest,
+                equity_shares: sp.equity_shares ?? state.forecastParams.equity_shares ?? 0,
+                equity_share_price: sp.equity_share_price ?? state.forecastParams.equity_share_price ?? 0,
                 custom_items: sp.custom_items || [],
                 lump_sum: sp.lump_sum ?? state.forecastParams.lump_sum,
                 years: sp.years ?? state.forecastParams.years,
@@ -842,14 +848,22 @@
               <div class="rm-card-title">Accounts</div>
               <button class="rm-btn-ghost" id="btn-sync-accounts">Sync now</button>
             </div>
+            ${(() => {
+              const sp = snap.payoff_plan || {};
+              const eqShares = Number(sp.equity_shares || 0);
+              const eqPrice = Number(sp.equity_share_price || 0);
+              const equityVal = Math.max(0, eqShares * eqPrice);
+              return `
             <div class="rm-budget-row"><div style="flex:1;font-weight:500;">Credit Cards</div><div class="num" style="font-weight:600;color:#fb7185;">${fmtMoney(totalCards)}</div></div>
             <div class="rm-budget-row"><div style="flex:1;font-weight:500;">Student Loans (Nelnet)</div><div class="num" style="font-weight:600;">${fmtMoney(totalLoans)}</div></div>
             ${totalMiscDebts > 0 ? `<div class="rm-budget-row"><div style="flex:1;font-weight:500;">Miscellaneous</div><div class="num" style="font-weight:600;color:#fbbf24;">${fmtMoney(totalMiscDebts)}</div></div>` : ""}
             <div class="rm-budget-row"><div style="flex:1;font-weight:500;">Investments (Fidelity)</div><div class="num" style="font-weight:600;color:#34d399;">${fmtMoney(totalInv)}</div></div>
+            ${equityVal > 0 ? `<div class="rm-budget-row"><div style="flex:1;font-weight:500;">Company Equity <span class="rm-muted" style="font-size:11.5px;">(${eqShares.toLocaleString("en-US")} sh @ $${eqPrice.toFixed(2)})</span></div><div class="num" style="font-weight:600;color:#a78bfa;">${fmtMoney(equityVal)}</div></div>` : ""}
             <div class="rm-budget-row">
               <div style="flex:1;font-weight:600;">Net Worth</div>
-              <div class="num" style="font-weight:700;">${fmtMoney(totalInv - totalDebt)}</div>
-            </div>
+              <div class="num" style="font-weight:700;">${fmtMoney(totalInv + equityVal - totalDebt)}</div>
+            </div>`;
+            })()}
           </div>
 
           <!-- 4. Recent Activity -->
@@ -1305,6 +1319,21 @@
               <div>
                 <div style="display:flex;justify-content:space-between;font-size:13px;"><span>One-Time Lump Sum</span><strong class="num" id="fc-lump-lbl">${fmtMoney(p.lump_sum || 0)}</strong></div>
                 <input type="range" class="rm-slider" id="fc-lump" min="0" max="15000" step="500" value="${p.lump_sum || 0}"/>
+              </div>
+
+              <div style="border-top:1px solid #242833;padding-top:12px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                  <span style="font-size:12.5px;font-weight:600;color:#f8fafc;">Company Equity <span class="rm-muted" style="font-weight:400;font-size:11.5px;">(Net Worth only)</span></span>
+                  <strong class="num" id="fc-eq-total-lbl" style="font-size:13px;color:#a78bfa;">${fmtMoney((p.equity_shares || 0) * (p.equity_share_price || 0))}</strong>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+                  <span class="rm-muted" style="font-size:12.5px;white-space:nowrap;">Total Shares</span>
+                  <input class="rm-input" id="fc-eq-shares" type="number" min="0" step="1" placeholder="e.g. 10000" value="${p.equity_shares || ""}" style="padding:6px 10px;font-size:13px;"/>
+                </div>
+                <div>
+                  <div style="display:flex;justify-content:space-between;font-size:13px;"><span>Value / Share</span><strong class="num" id="fc-eq-price-lbl" style="color:#a78bfa;">$${Number(p.equity_share_price || 0).toFixed(2)}/sh</strong></div>
+                  <input type="range" class="rm-slider" id="fc-eq-price" min="0" max="250" step="0.5" value="${p.equity_share_price || 0}"/>
+                </div>
               </div>
 
               <div style="border-top:1px solid #242833;padding-top:10px;">
@@ -1765,6 +1794,44 @@
     bindSlider("fc-sav", "fc-sav-lbl", "est_savings", (v) => `${fmtMoney(v)}/mo`);
     bindSlider("fc-inv", "fc-inv-lbl", "est_invest", (v) => `${fmtMoney(v)}/mo`);
     bindSlider("fc-lump", "fc-lump-lbl", "lump_sum", (v) => fmtMoney(v));
+
+    const updateEquityTotalLabel = () => {
+      const totEl = document.getElementById("fc-eq-total-lbl");
+      if (totEl) {
+        totEl.textContent = fmtMoney((Number(state.forecastParams.equity_shares) || 0) * (Number(state.forecastParams.equity_share_price) || 0));
+      }
+    };
+    const eqSharesEl = document.getElementById("fc-eq-shares");
+    if (eqSharesEl) {
+      eqSharesEl.addEventListener("input", () => {
+        state.forecastParams.equity_shares = Math.max(0, parseFloat(eqSharesEl.value) || 0);
+        updateEquityTotalLabel();
+        scheduleForecast(120, { patchOnly: true, trials: 120 });
+      });
+      eqSharesEl.addEventListener("change", () => {
+        state.forecastParams.equity_shares = Math.max(0, parseFloat(eqSharesEl.value) || 0);
+        updateEquityTotalLabel();
+        scheduleForecast(10, { patchOnly: true, trials: 400 });
+      });
+    }
+    const eqPriceEl = document.getElementById("fc-eq-price");
+    if (eqPriceEl) {
+      const eqPriceLbl = document.getElementById("fc-eq-price-lbl");
+      eqPriceEl.addEventListener("input", () => {
+        const v = Math.max(0, parseFloat(eqPriceEl.value) || 0);
+        state.forecastParams.equity_share_price = v;
+        if (eqPriceLbl) eqPriceLbl.textContent = `$${v.toFixed(2)}/sh`;
+        updateEquityTotalLabel();
+        scheduleForecast(45, { patchOnly: true, trials: 120 });
+      });
+      eqPriceEl.addEventListener("change", () => {
+        const v = Math.max(0, parseFloat(eqPriceEl.value) || 0);
+        state.forecastParams.equity_share_price = v;
+        if (eqPriceLbl) eqPriceLbl.textContent = `$${v.toFixed(2)}/sh`;
+        updateEquityTotalLabel();
+        scheduleForecast(10, { patchOnly: true, trials: 400 });
+      });
+    }
 
     document.getElementById("fc-real-toggle")?.addEventListener("click", () => {
       state.forecastParams.real_dollars = !state.forecastParams.real_dollars;

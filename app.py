@@ -1253,6 +1253,8 @@ def make_handler(db: FinanceDB, server_port: int):
                         est_savings=float(body.get("est_savings") or 0.0),
                         est_invest=float(body.get("est_invest") or 0.0),
                         custom_items=body.get("custom_items") if isinstance(body.get("custom_items"), list) else None,
+                        equity_shares=float(body.get("equity_shares") or 0.0),
+                        equity_share_price=float(body.get("equity_share_price") or 0.0),
                     )
                     return self._send_json(fc)
 
@@ -1287,6 +1289,8 @@ def make_handler(db: FinanceDB, server_port: int):
                         est_savings=float(body.get("est_savings") or 0.0),
                         est_invest=float(body.get("est_invest") or 0.0),
                         custom_items=body.get("custom_items") if isinstance(body.get("custom_items"), list) else None,
+                        equity_shares=float(body.get("equity_shares") or 0.0),
+                        equity_share_price=float(body.get("equity_share_price") or 0.0),
                     )
                     effective_extra = float(fc["params"]["extra_monthly"])
                     prof_updates: Dict[str, Any] = {
@@ -1315,6 +1319,9 @@ def make_handler(db: FinanceDB, server_port: int):
                         "est_other_living": fc["params"]["est_other_living"],
                         "est_savings": fc["params"]["est_savings"],
                         "est_invest": fc["params"]["est_invest"],
+                        "equity_shares": fc["params"]["equity_shares"],
+                        "equity_share_price": fc["params"]["equity_share_price"],
+                        "equity_value": fc["params"]["equity_value"],
                         "custom_items": fc["params"]["custom_items"],
                         "years": years,
                         "expected_return_pct": exp_ret,

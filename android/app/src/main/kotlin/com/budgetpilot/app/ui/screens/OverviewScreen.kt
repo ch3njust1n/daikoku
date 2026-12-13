@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.budgetpilot.app.data.DashboardSnapshot
+import com.budgetpilot.app.data.SavedPayoffPlan
 import com.budgetpilot.app.data.SpendingAnalyticsResult
 import com.budgetpilot.app.ui.theme.AlertRed
 import com.budgetpilot.app.ui.theme.BorderHairline
@@ -64,6 +65,7 @@ import kotlin.math.roundToInt
 @Composable
 fun OverviewScreen(
     snap: DashboardSnapshot,
+    savedPayoffPlan: SavedPayoffPlan? = null,
     isBusy: Boolean,
     onGenerateSummary: () -> Unit,
     onSpeakText: (String) -> Unit,
@@ -73,7 +75,10 @@ fun OverviewScreen(
     val an = snap.analytics
     val dc = snap.debtComparison
     val totalInv = snap.investments.sumOf { it.balance }
-    val netWorth = totalInv - dc.totalDebt
+    val equityShares = (savedPayoffPlan?.equityShares ?: 0.0).coerceAtLeast(0.0)
+    val equityPrice = (savedPayoffPlan?.equitySharePrice ?: 0.0).coerceAtLeast(0.0)
+    val equityVal = equityShares * equityPrice
+    val netWorth = totalInv + equityVal - dc.totalDebt
     val mtdSpend = an.categoryForecasts.sumOf { it.actualMtd }
     val budgetFrac = if (an.totalMonthlyBudget > 0) (mtdSpend / an.totalMonthlyBudget).toFloat().coerceIn(0f, 1f) else 0f
 
@@ -296,6 +301,24 @@ fun OverviewScreen(
                         }
                     }
                 }
+                if (equityVal > 0.0) {
+                    HorizontalDivider(color = BorderHairline)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clickable { onJumpToTab(2) }.padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column {
+                            Text("Company Equity", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "${"%,.0f".format(equityShares)} sh @ $${"%.2f".format(equityPrice)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = InkSecondary,
+                            )
+                        }
+                        Text(fmtMoney(equityVal), fontWeight = FontWeight.SemiBold, color = Color(0xFFA78BFA))
+                    }
+                }
             }
         }
 
@@ -355,20 +378,36 @@ private fun CumulativeSpendCanvas(an: SpendingAnalyticsResult) {
     val activePt = scrubIdx?.let { points.getOrNull(it.coerceIn(0, points.lastIndex)) }
 
     Column {
-        if (activePt != null) {
-            val remaining = budget - activePt.cum
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = Color(0xFF0E1117),
-                border = BorderStroke(1.dp, BorderHairline),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 6.dp),
-            ) {
+        // Fixed-height scrub readout slot — never shifts layout when tapping/dragging
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = Color(0xFF0E1117),
+            border = BorderStroke(1.dp, BorderHairline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 6.dp)
+                .height(48.dp),
+        ) {
+            if (activePt == null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        "Drag or tap chart to inspect daily cumulative spend",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = InkSecondary,
+                        maxLines = 1,
+                    )
+                }
+            } else {
+                val remaining = budget - activePt.cum
                 Row(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                        .fillMaxSize()
+                        .padding(horizontal = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -378,11 +417,13 @@ private fun CumulativeSpendCanvas(an: SpendingAnalyticsResult) {
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = InkPrimary,
+                            maxLines = 1,
                         )
                         Text(
                             "Day ${fmtMoney(activePt.daily, 2)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = InkSecondary,
+                            maxLines = 1,
                         )
                     }
                     Column(horizontalAlignment = Alignment.End) {
@@ -391,11 +432,13 @@ private fun CumulativeSpendCanvas(an: SpendingAnalyticsResult) {
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = BrandGreen,
+                            maxLines = 1,
                         )
                         Text(
                             if (remaining >= 0) "${fmtMoney(remaining)} left" else "${fmtMoney(abs(remaining))} over",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (remaining >= 0) Color(0xFF34D399) else AlertRed,
+                            maxLines = 1,
                         )
                     }
                 }
