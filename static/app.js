@@ -428,6 +428,50 @@
     `;
   }
 
+  function collectForecastEvents(fc, maxM) {
+    const byMonth = new Map();
+    const pushEv = (m, ev) => {
+      if (m == null || isNaN(m) || m < 0 || m > maxM) return;
+      const key = Math.round(Number(m));
+      if (!byMonth.has(key)) byMonth.set(key, []);
+      byMonth.get(key).push(ev);
+    };
+
+    for (const a of (fc.account_payoffs || [])) {
+      const pm = Number(a.paid_off_month);
+      if (!pm || pm > maxM) continue;
+      const cat = String(a.category || "").toLowerCase();
+      const color = cat === "credit card" ? "#6b8aff" : cat === "student loan" ? "#a78bfa" : "#fbbf24";
+      pushEv(pm, {
+        kind: "payoff",
+        priority: cat === "credit card" ? 2 : 3,
+        color,
+        label: `${a.name} paid off`,
+      });
+    }
+
+    const ms = fc.milestones || {};
+    if (ms.cards_paid_off && ms.cards_paid_off.reached && ms.cards_paid_off.months <= maxM) {
+      pushEv(ms.cards_paid_off.months, { kind: "milestone", priority: 2, color: "#6b8aff", label: "★ All Credit Cards Paid Off" });
+    }
+    if (ms.net_worth_zero && ms.net_worth_zero.reached && ms.net_worth_zero.months <= maxM) {
+      pushEv(ms.net_worth_zero.months, { kind: "milestone", priority: 1, color: "#fbbf24", label: "★ Net Worth Crosses $0" });
+    }
+    if (ms.debt_free && ms.debt_free.reached && ms.debt_free.months <= maxM) {
+      pushEv(ms.debt_free.months, { kind: "milestone", priority: 0, color: "#34d399", label: "★ 100% Debt-Free!" });
+    }
+    if (ms.net_worth_100k && ms.net_worth_100k.reached && ms.net_worth_100k.months <= maxM) {
+      pushEv(ms.net_worth_100k.months, { kind: "milestone", priority: 1, color: "#34d399", label: "★ Net Worth Hits $100k" });
+    }
+
+    for (const [, list] of byMonth) {
+      list.sort((a, b) => a.priority - b.priority);
+    }
+    return byMonth;
+  }
+
+  let _gpChartMeta = null;
+
   function svgGpForecastChart(fc) {
     const tl = (fc && fc.timeline) || [];
     if (tl.length < 2) return `<p class="rm-muted">Running Gaussian Process forecast…</p>`;
@@ -447,7 +491,7 @@
     const spanY = Math.max(1000, maxY - minY);
     const maxM = Math.max(1, tl[tl.length - 1].month);
 
-    const W = 620, H = 235, padL = 60, padR = 14, padT = 14, padB = 28;
+    const W = 620, H = 242, padL = 60, padR = 16, padT = 16, padB = 28;
     const plotW = W - padL - padR, plotH = H - padT - padB;
     const xFor = (m) => padL + (m / maxM) * plotW;
     const yFor = (v) => padT + plotH - ((v - minY) / spanY) * plotH;
@@ -472,22 +516,145 @@
       `<text x="${xFor(p.month)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="#94a3b8">${p.month === 0 ? "Now" : `Yr ${p.month / 12}`}</text>`
     ).join("");
 
+    // Default event markers placed directly on the GP curve
+    const eventsByMonth = collectForecastEvents(fc, maxM);
+    const eventMarkersSvg = [...eventsByMonth.entries()].map(([m, evs]) => {
+      const pt = tl[m] || tl.find((p) => p.month === m);
+      if (!pt) return "";
+      const cx = xFor(pt.month).toFixed(1);
+      const cy = yFor(pt[kMean] ?? 0).toFixed(1);
+      const topEv = evs[0];
+      return `
+        <g data-event-month="${m}">
+          <circle cx="${cx}" cy="${cy}" r="8" fill="${topEv.color}" opacity="0.22" style="pointer-events:none;"/>
+          <circle class="rm-gp-marker" data-marker-m="${m}" cx="${cx}" cy="${cy}" r="4.5" fill="${topEv.color}" stroke="#111317" stroke-width="1.8"/>
+        </g>`;
+    }).join("");
+
+    // Save chart geometry for interactive hover handler
+    _gpChartMeta = { tl, eventsByMonth, isDebtMode, kMean, mainColor, W, H, padL, padR, padT, padB, plotW, plotH, maxM, minY, spanY };
+
     return `
-      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;margin-top:8px;">
-        ${gridTicks}
-        ${!isDebtMode && yZero >= padT && yZero <= padT + plotH ? `<line x1="${padL}" y1="${yZero}" x2="${W - padR}" y2="${yZero}" stroke="#34d399" stroke-width="1.4" stroke-dasharray="6 4"/>` : ""}
-        <path d="${polyBand(kHi2, kLo2)}" fill="${bandFill}" opacity="0.12"/>
-        <path d="${polyBand(kHi1, kLo1)}" fill="${bandFill}" opacity="0.24"/>
-        <path d="${lineOf(kMean)}" fill="none" stroke="${mainColor}" stroke-width="3" stroke-linecap="round"/>
-        ${!isDebtMode ? `<path d="${lineOf("inv_p50")}" fill="none" stroke="#34d399" stroke-width="1.8" stroke-dasharray="4 4"/>` : ""}
-        ${xTicks}
-      </svg>
+      <div class="rm-gp-wrap" id="gp-chart-wrap">
+        <svg id="gp-chart-svg" viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;margin-top:8px;">
+          ${gridTicks}
+          ${!isDebtMode && yZero >= padT && yZero <= padT + plotH ? `<line x1="${padL}" y1="${yZero}" x2="${W - padR}" y2="${yZero}" stroke="#34d399" stroke-width="1.4" stroke-dasharray="6 4"/>` : ""}
+          <path d="${polyBand(kHi2, kLo2)}" fill="${bandFill}" opacity="0.12"/>
+          <path d="${polyBand(kHi1, kLo1)}" fill="${bandFill}" opacity="0.24"/>
+          <path d="${lineOf(kMean)}" fill="none" stroke="${mainColor}" stroke-width="3" stroke-linecap="round"/>
+          ${!isDebtMode ? `<path d="${lineOf("inv_p50")}" fill="none" stroke="#34d399" stroke-width="1.8" stroke-dasharray="4 4"/>` : ""}
+          ${eventMarkersSvg}
+          <line id="gp-hover-line" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 3" style="display:none;pointer-events:none;"/>
+          <circle id="gp-hover-dot" cx="0" cy="0" r="6" fill="${mainColor}" stroke="#f8fafc" stroke-width="2.2" style="display:none;pointer-events:none;"/>
+          <rect id="gp-hover-hit" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" style="fill:transparent;cursor:crosshair;"/>
+          ${xTicks}
+        </svg>
+        <div class="rm-gp-tooltip" id="gp-hover-tip" style="display:none;"></div>
+      </div>
       <div style="display:flex;flex-wrap:wrap;gap:16px;margin-top:10px;font-size:12px;color:#94a3b8;">
         <span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:3px;background:${mainColor};display:inline-block;"></span>GP Posterior Mean μ(t)</span>
         <span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:8px;background:${bandFill};opacity:0.35;border-radius:3px;display:inline-block;"></span>±1σ / ±2σ GP Uncertainty</span>
+        <span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:8px;height:8px;border-radius:50%;background:#34d399;box-shadow:0 0 0 3px rgba(52,211,153,0.22);display:inline-block;"></span>Payoff / Milestone Events</span>
         ${!isDebtMode ? `<span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:2px;background:#34d399;display:inline-block;"></span>Investments (P50)</span>` : ""}
       </div>
     `;
+  }
+
+  function bindForecastChartHover() {
+    const wrap = document.getElementById("gp-chart-wrap");
+    const svg = document.getElementById("gp-chart-svg");
+    const hit = document.getElementById("gp-hover-hit");
+    const vline = document.getElementById("gp-hover-line");
+    const dot = document.getElementById("gp-hover-dot");
+    const tip = document.getElementById("gp-hover-tip");
+    if (!wrap || !svg || !hit || !vline || !dot || !tip || !_gpChartMeta) return;
+
+    const meta = _gpChartMeta;
+    let activeMarkerM = null;
+
+    const showAtClientX = (clientX) => {
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const svgX = ((clientX - rect.left) / rect.width) * meta.W;
+      const frac = Math.max(0, Math.min(1, (svgX - meta.padL) / meta.plotW));
+      const targetM = Math.round(frac * meta.maxM);
+      const pt = meta.tl[targetM] || meta.tl.reduce((best, p) => Math.abs(p.month - targetM) < Math.abs(best.month - targetM) ? p : best, meta.tl[0]);
+      if (!pt) return;
+
+      const cx = meta.padL + (pt.month / meta.maxM) * meta.plotW;
+      const val = pt[meta.kMean] ?? 0;
+      const cy = meta.padT + meta.plotH - ((val - meta.minY) / meta.spanY) * meta.plotH;
+
+      vline.setAttribute("x1", cx.toFixed(1));
+      vline.setAttribute("x2", cx.toFixed(1));
+      vline.style.display = "";
+
+      const evs = meta.eventsByMonth.get(pt.month) || [];
+      dot.setAttribute("cx", cx.toFixed(1));
+      dot.setAttribute("cy", cy.toFixed(1));
+      dot.setAttribute("fill", evs.length ? evs[0].color : meta.mainColor);
+      dot.style.display = "";
+
+      if (activeMarkerM !== pt.month) {
+        if (activeMarkerM !== null) {
+          const prev = svg.querySelector(`[data-marker-m="${activeMarkerM}"]`);
+          if (prev) prev.setAttribute("r", "4.5");
+        }
+        const cur = svg.querySelector(`[data-marker-m="${pt.month}"]`);
+        if (cur) cur.setAttribute("r", "6.8");
+        activeMarkerM = pt.month;
+      }
+
+      const debtVal = Number(pt.gp_debt_mean ?? pt.debt_p50 ?? 0);
+      const debtSigma = Math.max(0, Math.round(((pt.gp_debt_hi1 ?? debtVal) - (pt.gp_debt_lo1 ?? debtVal)) / 2));
+      const nwVal = Number(pt.gp_nw_mean ?? pt.p50 ?? 0);
+      const invVal = Number(pt.inv_p50 ?? 0);
+
+      const evHtml = evs.length
+        ? `<div class="rm-gp-tip-events">${evs.map((e) =>
+            `<div class="rm-gp-tip-ev"><span style="width:8px;height:8px;border-radius:50%;background:${e.color};flex-shrink:0;"></span><span>${esc(e.label)}</span></div>`
+          ).join("")}</div>`
+        : "";
+
+      tip.innerHTML = `
+        <div class="rm-gp-tip-head">
+          <span>${esc(pt.date || `Month ${pt.month}`)}</span>
+          <span style="font-size:11px;color:#94a3b8;font-weight:500;">${pt.month === 0 ? "Now" : `Mo ${pt.month}`}</span>
+        </div>
+        <div class="rm-gp-tip-row">
+          <span style="color:#94a3b8;">Remaining Debt</span>
+          <strong class="num" style="color:#fb7185;">${fmtMoney(debtVal)}${debtSigma > 50 ? ` <span style="font-weight:400;color:#94a3b8;font-size:11px;">±${fmtMoney(debtSigma)}</span>` : ""}</strong>
+        </div>
+        <div class="rm-gp-tip-row">
+          <span style="color:#94a3b8;">Net Worth</span>
+          <strong class="num" style="color:${nwVal >= 0 ? "#34d399" : "#e2e8f0"};">${fmtMoney(nwVal)}</strong>
+        </div>
+        ${invVal > 0 ? `<div class="rm-gp-tip-row"><span style="color:#94a3b8;">Investments</span><strong class="num" style="color:#6b8aff;">${fmtMoney(invVal)}</strong></div>` : ""}
+        ${evHtml}
+      `;
+      tip.style.display = "block";
+
+      // Position tooltip cleanly on right or left of cursor so it never clips
+      const px = (cx / meta.W) * rect.width;
+      const tipW = tip.offsetWidth || 230;
+      const leftPx = (px + 16 + tipW > rect.width) ? Math.max(4, px - tipW - 14) : (px + 14);
+      tip.style.left = `${Math.round(leftPx)}px`;
+    };
+
+    hit.addEventListener("mousemove", (e) => showAtClientX(e.clientX));
+    hit.addEventListener("touchmove", (e) => {
+      if (e.touches && e.touches[0]) showAtClientX(e.touches[0].clientX);
+    }, { passive: true });
+    hit.addEventListener("mouseleave", () => {
+      vline.style.display = "none";
+      dot.style.display = "none";
+      tip.style.display = "none";
+      if (activeMarkerM !== null) {
+        const prev = svg.querySelector(`[data-marker-m="${activeMarkerM}"]`);
+        if (prev) prev.setAttribute("r", "4.5");
+        activeMarkerM = null;
+      }
+    });
   }
 
   // ---------------- 4 CLEAN VIEWS ----------------
@@ -1414,6 +1581,7 @@
     });
 
     // Forecast controls
+    bindForecastChartHover();
     document.querySelectorAll("[data-fc-yr]").forEach((b) => b.addEventListener("click", () => {
       state.forecastParams.years = Number(b.dataset.fcYr);
       loadForecast();
