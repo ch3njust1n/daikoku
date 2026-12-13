@@ -33,7 +33,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -1116,21 +1115,30 @@ fun ForecastSectionContent(
             EstimateSliderRow("One-Time Lump Sum", lumpSum, 0f..15000f, 500f, suffix = "") { lumpSum = it }
 
             HorizontalDivider(color = BorderHairline, modifier = Modifier.padding(vertical = 10.dp))
+            val savedEquityVal = (savedPayoffPlan?.equityShares ?: 0.0) * (savedPayoffPlan?.equitySharePrice ?: 0.0)
+            val equityDelta = equityValue - savedEquityVal
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
-                    Text("Company Equity", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = InkPrimary)
-                    Text("Affects Net Worth only", style = MaterialTheme.typography.labelSmall, color = InkSecondary)
+                Text("Company Equity", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = InkPrimary)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        fmtMoney(equityValue),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFA78BFA),
+                    )
+                    if (abs(equityDelta) >= 1.0) {
+                        Text(
+                            "(${if (equityDelta > 0) "+" else ""}${fmtMoney(equityDelta)})",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (equityDelta > 0) Color(0xFF34D399) else AlertRed,
+                        )
+                    }
                 }
-                Text(
-                    fmtMoney(equityValue),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFFA78BFA),
-                )
             }
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
@@ -1147,16 +1155,18 @@ fun ForecastSectionContent(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("Value / Share", style = MaterialTheme.typography.bodySmall, color = InkSecondary)
                     Text(
-                        "$${"%.2f".format(equitySharePrice)}/sh",
+                        "$${"%.2f".format(equitySharePrice)}/sh • ${fmtMoney(equityValue)}",
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.SemiBold,
                         color = Color(0xFFA78BFA),
                     )
                 }
-                Slider(
+                Spacer(Modifier.height(2.dp))
+                DaikokuSlider(
                     value = equitySharePrice,
-                    onValueChange = { equitySharePrice = (round(it / 0.5f) * 0.5f).coerceIn(0f, 250f) },
-                    valueRange = 0f..250f,
+                    range = 0f..250f,
+                    step = 0.5f,
+                    onChanged = { equitySharePrice = it },
                 )
             }
 
@@ -1253,15 +1263,96 @@ private fun EstimateSliderRow(
     valueColor: Color = InkPrimary,
     onChanged: (Float) -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth()) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, style = MaterialTheme.typography.bodySmall, color = InkSecondary)
             Text("${fmtMoney(value.toDouble())}$suffix", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = valueColor)
         }
-        Slider(
+        Spacer(Modifier.height(2.dp))
+        DaikokuSlider(
             value = value,
-            onValueChange = { onChanged(round(it / step) * step) },
-            valueRange = range,
+            range = range,
+            step = step,
+            onChanged = onChanged,
+        )
+    }
+}
+
+@Composable
+private fun DaikokuSlider(
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    step: Float,
+    onChanged: (Float) -> Unit,
+) {
+    val span = (range.endInclusive - range.start).coerceAtLeast(1e-5f)
+    val fraction = ((value - range.start) / span).coerceIn(0f, 1f)
+
+    fun valueForX(x: Float, widthPx: Float, thumbR: Float): Float {
+        val usableW = (widthPx - thumbR * 2f).coerceAtLeast(1f)
+        val f = ((x - thumbR) / usableW).coerceIn(0f, 1f)
+        val raw = range.start + f * span
+        return (round(raw / step) * step).coerceIn(range.start, range.endInclusive)
+    }
+
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(28.dp)
+            .pointerInput(range, step) {
+                val thumbR = 9.dp.toPx()
+                detectTapGestures { offset ->
+                    onChanged(valueForX(offset.x, size.width.toFloat(), thumbR))
+                }
+            }
+            .pointerInput(range, step) {
+                val thumbR = 9.dp.toPx()
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        onChanged(valueForX(offset.x, size.width.toFloat(), thumbR))
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        onChanged(valueForX(change.position.x, size.width.toFloat(), thumbR))
+                    },
+                )
+            },
+    ) {
+        val thumbR = 9.dp.toPx()
+        val trackH = 5.dp.toPx()
+        val cy = size.height / 2f
+        val startX = thumbR
+        val endX = (size.width - thumbR).coerceAtLeast(startX + 1f)
+        val activeX = startX + fraction * (endX - startX)
+
+        // Inactive track (matching desktop native dark range track)
+        drawLine(
+            color = Color(0xFFCBD5E1).copy(alpha = 0.78f),
+            start = Offset(startX, cy),
+            end = Offset(endX, cy),
+            strokeWidth = trackH,
+            cap = StrokeCap.Round,
+        )
+        // Active fill track (#6B8AFF accent blue)
+        if (activeX > startX) {
+            drawLine(
+                color = BrandGreen,
+                start = Offset(startX, cy),
+                end = Offset(activeX, cy),
+                strokeWidth = trackH,
+                cap = StrokeCap.Round,
+            )
+        }
+        // Circular desktop-style thumb: crisp off-white ring + cool slate center
+        drawCircle(
+            color = Color(0xFFF8FAFC),
+            radius = thumbR,
+            center = Offset(activeX, cy),
+        )
+        drawCircle(
+            color = Color(0xFF7B859A),
+            radius = thumbR - 2.dp.toPx(),
+            center = Offset(activeX, cy),
         )
     }
 }

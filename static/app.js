@@ -1322,18 +1322,27 @@
               </div>
 
               <div style="border-top:1px solid #242833;padding-top:12px;">
+                ${(() => {
+                  const curEqVal = (Number(p.equity_shares) || 0) * (Number(p.equity_share_price) || 0);
+                  const savedEqVal = savedPlan ? (Number(savedPlan.equity_shares || 0) * Number(savedPlan.equity_share_price || 0)) : 0;
+                  const eqDelta = curEqVal - savedEqVal;
+                  const deltaHtml = Math.abs(eqDelta) >= 1
+                    ? `<span style="font-size:12px;font-weight:600;color:${eqDelta > 0 ? "#34d399" : "#fb7185"};margin-left:6px;">(${eqDelta > 0 ? "+" : ""}${fmtMoney(eqDelta)})</span>`
+                    : "";
+                  return `
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-                  <span style="font-size:12.5px;font-weight:600;color:#f8fafc;">Company Equity <span class="rm-muted" style="font-weight:400;font-size:11.5px;">(Net Worth only)</span></span>
-                  <strong class="num" id="fc-eq-total-lbl" style="font-size:13px;color:#a78bfa;">${fmtMoney((p.equity_shares || 0) * (p.equity_share_price || 0))}</strong>
+                  <span style="font-size:12.5px;font-weight:600;color:#f8fafc;">Company Equity</span>
+                  <span class="num" id="fc-eq-total-lbl" style="font-size:13px;font-weight:700;color:#a78bfa;">${fmtMoney(curEqVal)}${deltaHtml}</span>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
                   <span class="rm-muted" style="font-size:12.5px;white-space:nowrap;">Total Shares</span>
                   <input class="rm-input" id="fc-eq-shares" type="number" min="0" step="1" placeholder="e.g. 10000" value="${p.equity_shares || ""}" style="padding:6px 10px;font-size:13px;"/>
                 </div>
                 <div>
-                  <div style="display:flex;justify-content:space-between;font-size:13px;"><span>Value / Share</span><strong class="num" id="fc-eq-price-lbl" style="color:#a78bfa;">$${Number(p.equity_share_price || 0).toFixed(2)}/sh</strong></div>
+                  <div style="display:flex;justify-content:space-between;font-size:13px;"><span>Value / Share</span><strong class="num" id="fc-eq-price-lbl" style="color:#a78bfa;">$${Number(p.equity_share_price || 0).toFixed(2)}/sh • ${fmtMoney(curEqVal)}</strong></div>
                   <input type="range" class="rm-slider" id="fc-eq-price" min="0" max="250" step="0.5" value="${p.equity_share_price || 0}"/>
-                </div>
+                </div>`;
+                })()}
               </div>
 
               <div style="border-top:1px solid #242833;padding-top:10px;">
@@ -1795,40 +1804,50 @@
     bindSlider("fc-inv", "fc-inv-lbl", "est_invest", (v) => `${fmtMoney(v)}/mo`);
     bindSlider("fc-lump", "fc-lump-lbl", "lump_sum", (v) => fmtMoney(v));
 
-    const updateEquityTotalLabel = () => {
+    const updateEquityLabels = () => {
+      const shares = Number(state.forecastParams.equity_shares) || 0;
+      const price = Number(state.forecastParams.equity_share_price) || 0;
+      const curVal = shares * price;
+      const sp = (state.snap && state.snap.payoff_plan) || null;
+      const savedVal = sp ? (Number(sp.equity_shares || 0) * Number(sp.equity_share_price || 0)) : 0;
+      const delta = curVal - savedVal;
       const totEl = document.getElementById("fc-eq-total-lbl");
       if (totEl) {
-        totEl.textContent = fmtMoney((Number(state.forecastParams.equity_shares) || 0) * (Number(state.forecastParams.equity_share_price) || 0));
+        const deltaHtml = Math.abs(delta) >= 1
+          ? `<span style="font-size:12px;font-weight:600;color:${delta > 0 ? "#34d399" : "#fb7185"};margin-left:6px;">(${delta > 0 ? "+" : ""}${fmtMoney(delta)})</span>`
+          : "";
+        totEl.innerHTML = `${fmtMoney(curVal)}${deltaHtml}`;
+      }
+      const priceLbl = document.getElementById("fc-eq-price-lbl");
+      if (priceLbl) {
+        priceLbl.textContent = `$${price.toFixed(2)}/sh • ${fmtMoney(curVal)}`;
       }
     };
     const eqSharesEl = document.getElementById("fc-eq-shares");
     if (eqSharesEl) {
       eqSharesEl.addEventListener("input", () => {
         state.forecastParams.equity_shares = Math.max(0, parseFloat(eqSharesEl.value) || 0);
-        updateEquityTotalLabel();
+        updateEquityLabels();
         scheduleForecast(120, { patchOnly: true, trials: 120 });
       });
       eqSharesEl.addEventListener("change", () => {
         state.forecastParams.equity_shares = Math.max(0, parseFloat(eqSharesEl.value) || 0);
-        updateEquityTotalLabel();
+        updateEquityLabels();
         scheduleForecast(10, { patchOnly: true, trials: 400 });
       });
     }
     const eqPriceEl = document.getElementById("fc-eq-price");
     if (eqPriceEl) {
-      const eqPriceLbl = document.getElementById("fc-eq-price-lbl");
       eqPriceEl.addEventListener("input", () => {
         const v = Math.max(0, parseFloat(eqPriceEl.value) || 0);
         state.forecastParams.equity_share_price = v;
-        if (eqPriceLbl) eqPriceLbl.textContent = `$${v.toFixed(2)}/sh`;
-        updateEquityTotalLabel();
+        updateEquityLabels();
         scheduleForecast(45, { patchOnly: true, trials: 120 });
       });
       eqPriceEl.addEventListener("change", () => {
         const v = Math.max(0, parseFloat(eqPriceEl.value) || 0);
         state.forecastParams.equity_share_price = v;
-        if (eqPriceLbl) eqPriceLbl.textContent = `$${v.toFixed(2)}/sh`;
-        updateEquityTotalLabel();
+        updateEquityLabels();
         scheduleForecast(10, { patchOnly: true, trials: 400 });
       });
     }
