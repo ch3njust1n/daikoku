@@ -597,7 +597,6 @@
           <div class="rm-card-header">
             <div>
               <div class="rm-card-title">Weekly Spending &amp; Habit Report</div>
-              <div class="rm-muted">Detects abnormal habits &amp; debt-forecast drift each week</div>
             </div>
             <button class="rm-btn-pill rm-btn-primary" id="btn-refresh-weekly">Generate Report</button>
           </div>
@@ -654,7 +653,7 @@
               <div class="rm-card-title">Weekly Spending &amp; Habit Report</div>
               <span class="rm-badge ${badgeCls}">${badgeTxt}</span>
             </div>
-            <div class="rm-muted" style="font-size:12px;margin-top:2px;">${esc(wr.week_start)} to ${esc(wr.week_end)} • Auto-updates weekly every Sunday</div>
+            <div class="rm-muted" style="font-size:12px;margin-top:2px;">${esc(wr.week_start)} to ${esc(wr.week_end)}</div>
           </div>
           <button class="rm-btn-pill" id="btn-refresh-weekly" style="padding:6px 12px;font-size:12px;">↻ Refresh</button>
         </div>
@@ -765,7 +764,6 @@
           <div class="rm-card" style="padding:18px 20px;">
             <div class="rm-card-header">
               <div class="rm-card-title">Monthly Budgets</div>
-              <span class="rm-muted" style="font-size:12px;">Click limit to edit</span>
             </div>
             <table class="rm-table">
               <thead><tr><th>Category</th><th class="right">Limit ($)</th><th class="right">Actual</th></tr></thead>
@@ -934,7 +932,6 @@
               <div class="rm-card-header">
                 <div>
                   <div class="rm-card-title">Payoff Schedule (${acctPayoffs.length} accounts • ${fmtMoney(fc.start.debt)})</div>
-                  <div class="rm-muted" style="font-size:12px;">Exact monthly payment &amp; payoff date per account under ${p.strategy}</div>
                 </div>
                 <button class="rm-btn-pill" id="btn-open-add-debt" style="padding:6px 12px;font-size:12px;">+ Add</button>
               </div>
@@ -1217,17 +1214,14 @@
     return `
       <div class="rm-card" id="agent-chat-card" style="display:flex;flex-direction:column;">
         <div class="rm-card-header" style="margin-bottom:10px;">
-          <div>
-            <div class="rm-card-title">AI Financial Agent</div>
-            <div class="rm-muted">SQL, Python, Forecasts, Files (PDF/Images/Text) &amp; Live Charts • Synced with mobile</div>
-          </div>
+          <div class="rm-card-title">AI Financial Agent</div>
           <button class="rm-btn-pill" id="btn-clear-chat" style="padding:6px 12px;font-size:12px;">Clear Thread</button>
         </div>
 
         ${threadBar}
 
         <div class="rm-chat-list" id="chat-list">
-          ${bubbles || `<div class="rm-muted">Ask anything — drop or attach PDFs, receipts, screenshots, CSVs, or text files, run Python simulations, visualize cash flow, or ask me to modify data (I'll always confirm first).</div>`}
+          ${bubbles || `<div class="rm-muted">Start a conversation.</div>`}
           ${groupedPendingCard}
           <div id="agent-typing-slot">${(state.busy || state.remoteAgentTyping) ? `<div class="rm-chat-bubble assistant"><div class="rm-typing-dots"><span></span><span></span><span></span></div></div>` : ""}</div>
         </div>
