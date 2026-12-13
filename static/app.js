@@ -1360,7 +1360,7 @@
               </div>
 
               <button class="rm-btn-pill rm-btn-primary" id="btn-save-payoff-plan" style="width:100%;">
-                Save as My Payoff Plan
+                Save
               </button>
             </div>
           </div>

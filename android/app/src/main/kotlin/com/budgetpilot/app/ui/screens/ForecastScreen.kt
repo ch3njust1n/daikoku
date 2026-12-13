@@ -1243,7 +1243,7 @@ fun ForecastSectionContent(
                 },
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Save as My Payoff Plan", maxLines = 1)
+                Text("Save", maxLines = 1)
             }
         }
     }
