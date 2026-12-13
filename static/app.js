@@ -370,9 +370,12 @@
 
   // ---------------- CLEAN SVG CHARTS ----------------
 
+  let _cumSpendMeta = null;
+
   function svgCumulativeSpend(snap) {
     const today = new Date();
     const curPrefix = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
+    const monthLabel = today.toLocaleString("en-US", { month: "short" });
     const curDays = new Array(32).fill(0);
     (snap.recent_transactions || []).forEach((t) => {
       if ((t.tx_type || "expense") !== "expense") return;
@@ -385,7 +388,7 @@
     let acc = 0;
     for (let d = 1; d <= curDay; d++) {
       acc += curDays[d];
-      cum.push(acc);
+      cum.push({ day: d, daily: curDays[d], cum: acc });
     }
     const anSum = (snap.analytics && snap.analytics.summary) || {};
     const budget = Number(anSum.total_monthly_budget || (snap.analytics && snap.analytics.total_monthly_budget) || 2500);
@@ -394,26 +397,99 @@
     const xFor = (d) => ((d - 1) / 30) * plotW;
     const yFor = (v) => plotH - (v / maxY) * (plotH - 10);
 
-    const pts = cum.map((v, i) => `${xFor(i + 1).toFixed(1)},${yFor(v).toFixed(1)}`);
+    const pts = cum.map((p) => `${xFor(p.day).toFixed(1)},${yFor(p.cum).toFixed(1)}`);
     const path = pts.length ? `M ${pts.join(" L ")}` : "";
     const area = pts.length ? `M 0,${plotH} L ${pts.join(" L ")} L ${xFor(cum.length).toFixed(1)},${plotH} Z` : "";
     const lastX = xFor(cum.length || 1);
-    const lastY = yFor(cum[cum.length - 1] || 0);
+    const lastY = yFor((cum[cum.length - 1] && cum[cum.length - 1].cum) || 0);
     const yBud = yFor(budget);
 
+    _cumSpendMeta = { cum, budget, monthLabel, W, H, plotW, plotH, maxY };
+
     return `
-      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;margin-top:10px;">
-        <line x1="0" y1="${yBud}" x2="${plotW}" y2="${yBud}" stroke="#334155" stroke-width="1.2" stroke-dasharray="5 4"/>
-        <text x="${plotW + 6}" y="${yBud + 4}" font-size="10.5" fill="#94a3b8">${fmtMoney(budget)}</text>
-        <line x1="0" y1="${plotH}" x2="${plotW}" y2="${plotH}" stroke="#242833" stroke-width="1"/>
-        ${area ? `<path d="${area}" fill="rgba(107,138,255,0.18)"/>` : ""}
-        ${path ? `<path d="${path}" fill="none" stroke="#6b8aff" stroke-width="3" stroke-linecap="round"/>` : ""}
-        <circle cx="${lastX}" cy="${lastY}" r="5" fill="#16181e" stroke="#6b8aff" stroke-width="3"/>
-        <text x="0" y="${H - 4}" font-size="10.5" fill="#64748b">1st</text>
-        <text x="${(plotW * 0.5).toFixed(0)}" y="${H - 4}" font-size="10.5" fill="#64748b">16th</text>
-        <text x="${(plotW - 18).toFixed(0)}" y="${H - 4}" font-size="10.5" fill="#64748b">31st</text>
-      </svg>
+      <div class="rm-gp-wrap" id="cum-spend-wrap">
+        <svg id="cum-spend-svg" viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;margin-top:10px;">
+          <line x1="0" y1="${yBud}" x2="${plotW}" y2="${yBud}" stroke="#334155" stroke-width="1.2" stroke-dasharray="5 4"/>
+          <text x="${plotW + 6}" y="${yBud + 4}" font-size="10.5" fill="#94a3b8">${fmtMoney(budget)}</text>
+          <line x1="0" y1="${plotH}" x2="${plotW}" y2="${plotH}" stroke="#242833" stroke-width="1"/>
+          ${area ? `<path d="${area}" fill="rgba(107,138,255,0.18)"/>` : ""}
+          ${path ? `<path d="${path}" fill="none" stroke="#6b8aff" stroke-width="3" stroke-linecap="round"/>` : ""}
+          <circle cx="${lastX}" cy="${lastY}" r="5" fill="#16181e" stroke="#6b8aff" stroke-width="3"/>
+          <line id="cum-hover-line" x1="0" y1="6" x2="0" y2="${plotH}" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 3" style="display:none;pointer-events:none;"/>
+          <circle id="cum-hover-dot" cx="0" cy="0" r="5.5" fill="#6b8aff" stroke="#f8fafc" stroke-width="2" style="display:none;pointer-events:none;"/>
+          <rect id="cum-hover-hit" x="0" y="0" width="${plotW}" height="${plotH}" style="fill:transparent;cursor:crosshair;"/>
+          <text x="0" y="${H - 4}" font-size="10.5" fill="#64748b">1st</text>
+          <text x="${(plotW * 0.5).toFixed(0)}" y="${H - 4}" font-size="10.5" fill="#64748b">16th</text>
+          <text x="${(plotW - 18).toFixed(0)}" y="${H - 4}" font-size="10.5" fill="#64748b">31st</text>
+        </svg>
+        <div class="rm-gp-tooltip" id="cum-hover-tip" style="display:none;min-width:190px;"></div>
+      </div>
     `;
+  }
+
+  function bindCumulativeSpendHover() {
+    const svg = document.getElementById("cum-spend-svg");
+    const hit = document.getElementById("cum-hover-hit");
+    const vline = document.getElementById("cum-hover-line");
+    const dot = document.getElementById("cum-hover-dot");
+    const tip = document.getElementById("cum-hover-tip");
+    if (!svg || !hit || !vline || !dot || !tip || !_cumSpendMeta || !_cumSpendMeta.cum.length) return;
+
+    const meta = _cumSpendMeta;
+    const showAt = (clientX) => {
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const svgX = ((clientX - rect.left) / rect.width) * meta.W;
+      const rawDay = Math.round(1 + (Math.max(0, Math.min(meta.plotW, svgX)) / meta.plotW) * 30);
+      const clampedDay = Math.max(1, Math.min(meta.cum.length, rawDay));
+      const pt = meta.cum[clampedDay - 1];
+      if (!pt) return;
+
+      const cx = ((pt.day - 1) / 30) * meta.plotW;
+      const cy = meta.plotH - (pt.cum / meta.maxY) * (meta.plotH - 10);
+
+      vline.setAttribute("x1", cx.toFixed(1));
+      vline.setAttribute("x2", cx.toFixed(1));
+      vline.style.display = "";
+      dot.setAttribute("cx", cx.toFixed(1));
+      dot.setAttribute("cy", cy.toFixed(1));
+      dot.style.display = "";
+
+      const rem = meta.budget - pt.cum;
+      tip.innerHTML = `
+        <div class="rm-gp-tip-head">
+          <span>${esc(meta.monthLabel)} ${pt.day}</span>
+          <span style="font-size:11px;color:#94a3b8;font-weight:500;">Day ${pt.day}</span>
+        </div>
+        <div class="rm-gp-tip-row">
+          <span style="color:#94a3b8;">Spent that day</span>
+          <strong class="num" style="color:#f8fafc;">${fmtMoney(pt.daily, 2)}</strong>
+        </div>
+        <div class="rm-gp-tip-row">
+          <span style="color:#94a3b8;">Month-to-date</span>
+          <strong class="num" style="color:#6b8aff;">${fmtMoney(pt.cum, 2)}</strong>
+        </div>
+        <div class="rm-gp-tip-row">
+          <span style="color:#94a3b8;">Budget left</span>
+          <strong class="num" style="color:${rem >= 0 ? "#34d399" : "#fb7185"};">${fmtMoney(rem, 0)}</strong>
+        </div>
+      `;
+      tip.style.display = "block";
+      const px = (cx / meta.W) * rect.width;
+      const tipW = tip.offsetWidth || 200;
+      const leftPx = (px + 14 + tipW > rect.width) ? Math.max(4, px - tipW - 12) : (px + 12);
+      tip.style.left = `${Math.round(leftPx)}px`;
+    };
+
+    hit.addEventListener("mousemove", (e) => showAt(e.clientX));
+    hit.addEventListener("touchmove", (e) => {
+      if (e.touches && e.touches[0]) showAt(e.touches[0].clientX);
+    }, { passive: true });
+    hit.addEventListener("mouseleave", () => {
+      vline.style.display = "none";
+      dot.style.display = "none";
+      tip.style.display = "none";
+    });
   }
 
   function svgDonut(slices, centerTop, centerVal, size = 210) {
@@ -1628,7 +1704,8 @@
       });
     });
 
-    // Forecast controls
+    // Forecast & Home controls
+    bindCumulativeSpendHover();
     bindForecastChartHover();
     document.querySelectorAll("[data-fc-yr]").forEach((b) => b.addEventListener("click", () => {
       state.forecastParams.years = Number(b.dataset.fcYr);
