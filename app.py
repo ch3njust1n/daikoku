@@ -1235,6 +1235,7 @@ def make_handler(db: FinanceDB, server_port: int):
                         strategy=str(body.get("strategy") or "avalanche"),
                         lump_sum=float(body.get("lump_sum") or 0.0),
                         use_budget_model=bool(body.get("use_budget_model", False)),
+                        gross_annual_override=body.get("gross_annual"),
                         est_rent=body.get("est_rent"),
                         est_utilities=body.get("est_utilities"),
                         est_food=body.get("est_food"),
@@ -1268,6 +1269,7 @@ def make_handler(db: FinanceDB, server_port: int):
                         strategy=strategy,
                         lump_sum=lump_sum,
                         use_budget_model=use_budget_model,
+                        gross_annual_override=body.get("gross_annual"),
                         est_rent=body.get("est_rent"),
                         est_utilities=body.get("est_utilities"),
                         est_food=body.get("est_food"),
@@ -1281,6 +1283,8 @@ def make_handler(db: FinanceDB, server_port: int):
                         "extra_debt_payment": effective_extra,
                         "debt_strategy": strategy,
                     }
+                    if body.get("gross_annual") is not None and float(body["gross_annual"]) > 0:
+                        prof_updates["gross_annual"] = float(body["gross_annual"])
                     if body.get("est_rent") is not None:
                         prof_updates["candidate_rent"] = float(body["est_rent"])
                     if body.get("est_utilities") is not None:
@@ -1290,6 +1294,7 @@ def make_handler(db: FinanceDB, server_port: int):
                     plan = {
                         "strategy": strategy,
                         "use_budget_model": use_budget_model,
+                        "gross_annual": fc["params"]["gross_annual"],
                         "extra_monthly": effective_extra,
                         "monthly_debt_budget": fc["params"]["monthly_debt_budget"],
                         "spend_cut_monthly": spend_cut,

@@ -13,6 +13,8 @@ import math
 import random
 from typing import Any, Dict, List, Optional
 
+from finance_engine import calculate_paycheck
+
 
 def _add_months(start: date, months: int) -> str:
     total = (start.year * 12 + (start.month - 1)) + months
@@ -43,6 +45,7 @@ def run_financial_forecast(
     lump_sum: float = 0.0,
     # Cash-flow budget estimates
     use_budget_model: bool = False,
+    gross_annual_override: Optional[float] = None,
     est_rent: Optional[float] = None,
     est_utilities: Optional[float] = None,
     est_food: Optional[float] = None,
@@ -53,7 +56,7 @@ def run_financial_forecast(
 ) -> Dict[str, Any]:
     years = max(1, min(15, int(years)))
     months = years * 12
-    trials = max(100, min(1000, int(trials)))
+    trials = max(80, min(1000, int(trials)))
     clean_strategy = "snowball" if (strategy or "").lower().strip() == "snowball" else "avalanche"
     lump_sum_val = max(0.0, float(lump_sum or 0.0))
 
@@ -62,6 +65,12 @@ def run_financial_forecast(
     debts_raw = snapshot.get("debts") or []
     investments_raw = snapshot.get("investments") or []
     analytics = snapshot.get("analytics") or {}
+
+    eff_gross_annual = float(profile.get("gross_annual") or 135000.0)
+    if gross_annual_override is not None and float(gross_annual_override) > 0:
+        eff_gross_annual = float(gross_annual_override)
+        sim_profile = {**profile, "pay_type": "salary", "gross_annual": eff_gross_annual}
+        paycheck = calculate_paycheck(sim_profile)
 
     base_monthly_net = float(paycheck.get("monthly_net_budget_base") or paycheck.get("monthly_net_avg") or 7182.0)
 
@@ -459,6 +468,7 @@ def run_financial_forecast(
             "salary_growth_pct": salary_growth_pct,
             "monthly_spend_sigma": round(monthly_spend_sigma, 2),
             "use_budget_model": use_budget_model,
+            "gross_annual": round(eff_gross_annual, 2),
             "est_rent": round(rent_v, 2),
             "est_utilities": round(util_v, 2),
             "est_food": round(food_v, 2),

@@ -18,6 +18,7 @@
       years: 5,
       strategy: "avalanche",
       use_budget_model: true,
+      gross_annual: 135000,
       est_rent: 1800,
       est_utilities: 175,
       est_food: 650,
@@ -210,11 +211,15 @@
       state.chatMessages = chat.messages || [];
       state.pendingActions = chat.pending_actions || [];
       state.remoteAgentTyping = !!chat.agent_typing;
+      if (snap.profile && snap.profile.gross_annual) {
+        state.forecastParams.gross_annual = Number(snap.profile.gross_annual);
+      }
       if (snap.payoff_plan) {
         const sp = snap.payoff_plan;
         state.forecastParams = {
           ...state.forecastParams,
           strategy: sp.strategy || "avalanche",
+          gross_annual: sp.gross_annual ?? state.forecastParams.gross_annual,
           est_rent: sp.est_rent ?? state.forecastParams.est_rent,
           est_utilities: sp.est_utilities ?? state.forecastParams.est_utilities,
           est_food: sp.est_food ?? state.forecastParams.est_food,
@@ -328,21 +333,29 @@
 
   let _forecastTimer = null;
   let _forecastReqSeq = 0;
-  function scheduleForecast(delayMs = 180) {
+  function scheduleForecast(delayMs = 80, opts = {}) {
     clearTimeout(_forecastTimer);
-    _forecastTimer = setTimeout(() => loadForecast(), delayMs);
+    _forecastTimer = setTimeout(() => loadForecast(opts), delayMs);
   }
 
-  async function loadForecast() {
+  async function loadForecast(opts = {}) {
     const seq = ++_forecastReqSeq;
+    const patchOnly = !!opts.patchOnly;
+    const payload = {
+      ...state.forecastParams,
+      ...(opts.trials ? { trials: opts.trials } : {}),
+    };
     try {
       const fc = await api("/api/analytics/forecast", {
         method: "POST",
-        body: JSON.stringify(state.forecastParams),
+        body: JSON.stringify(payload),
       });
       if (seq !== _forecastReqSeq) return; // drop stale out-of-order response
       state.forecast = fc;
-      if (state.view === "forecast") render();
+      if (state.view === "forecast") {
+        if (patchOnly && patchForecastInPlace(fc)) return;
+        render();
+      }
     } catch (err) {
       if (seq === _forecastReqSeq) toast(`Forecast error: ${err.message}`);
     }
@@ -963,23 +976,12 @@
     `;
   }
 
-  function renderForecast(snap) {
-    const fc = state.forecast;
-    const p = state.forecastParams;
-    const savedPlan = snap.payoff_plan || null;
-
-    if (!fc) {
-      setTimeout(() => loadForecast(), 10);
-      return `<div class="rm-card"><p class="rm-muted">Running Gaussian Process debt &amp; wealth optimization…</p></div>`;
-    }
-
+  function buildForecastLeftHtml(fc, p, addDebtBox) {
     const opt = fc.optimization || {};
     const ms = fc.milestones || {};
     const end = fc.end || {};
-    const fp = fc.params || {};
     const acctPayoffs = fc.account_payoffs || [];
     const maxMo = Math.max(1, ...acctPayoffs.map((a) => a.paid_off_month || 1));
-    const deficit = Number(fp.cashflow_surplus || 0) < 0;
 
     const accountRows = acctPayoffs.map((a) => {
       const pct = a.paid_off_month != null ? Math.min(100, Math.max(6, Math.round((a.paid_off_month / maxMo) * 100))) : 100;
@@ -1005,49 +1007,7 @@
       `;
     }).join("");
 
-    const customRows = (p.custom_items || []).map((ci, idx) => `
-      <div style="display:flex;align-items:center;justify-content:space-between;background:#1c2029;border:1px solid #282d3a;border-radius:10px;padding:7px 10px;font-size:12.5px;">
-        <span>${esc(ci.name)}</span>
-        <div style="display:flex;align-items:center;gap:8px;">
-          <strong class="num">${fmtMoney(ci.amount)}/mo</strong>
-          <button class="rm-icon-btn btn-del-custom" data-cidx="${idx}" style="width:22px;height:22px;font-size:11px;">✕</button>
-        </div>
-      </div>
-    `).join("");
-
-    const addDebtBox = state.addingDebt ? `
-      <div class="rm-card" style="margin-bottom:14px;">
-        <div class="rm-card-title" style="margin-bottom:10px;">Add Debt Account</div>
-        <div class="rm-form-grid">
-          <div class="rm-field"><label>Name</label><input class="rm-input" id="nd-name" placeholder="Account name"/></div>
-          <div class="rm-field"><label>Category</label><select class="rm-select" id="nd-cat"><option>Credit Card</option><option>Student Loan</option><option>Personal Loan</option></select></div>
-          <div class="rm-field"><label>Balance ($)</label><input class="rm-input" id="nd-bal" type="number" step="0.01"/></div>
-          <div class="rm-field"><label>APR (%)</label><input class="rm-input" id="nd-apr" type="number" step="0.01"/></div>
-          <div class="rm-field"><label>Min/mo ($)</label><input class="rm-input" id="nd-min" type="number" step="0.01"/></div>
-        </div>
-        <div style="margin-top:12px;display:flex;gap:8px;">
-          <button class="rm-btn-pill rm-btn-primary" id="btn-save-debt">Save</button>
-          <button class="rm-btn-pill" id="btn-cancel-debt">Cancel</button>
-        </div>
-      </div>
-    ` : "";
-
     return `
-      <div class="rm-stack">
-        ${savedPlan ? `
-          <div class="rm-card" style="border-color:rgba(52,211,153,0.38);background:rgba(52,211,153,0.06);padding:14px 20px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:13.5px;">
-              <div>
-                <span class="rm-badge rm-badge-green" style="margin-right:8px;">Saved Payoff Plan</span>
-                <strong>${esc(savedPlan.strategy.toUpperCase())}</strong> • Debt Budget <strong>${fmtMoney(savedPlan.monthly_debt_budget || 0)}/mo</strong> → Debt-Free <strong style="color:#34d399;">${esc(savedPlan.debt_free_date)}</strong>
-              </div>
-              <span class="rm-muted" style="font-size:12px;">Saved ${esc(savedPlan.saved_at || "")}</span>
-            </div>
-          </div>
-        ` : ""}
-
-        <div class="rm-grid-2-wide">
-          <div class="rm-stack">
             <!-- Gaussian Process Debt & Wealth Optimization Chart -->
             <div class="rm-card">
               <div class="rm-card-header" style="margin-bottom:8px;">
@@ -1114,24 +1074,112 @@
                 </thead>
                 <tbody>${accountRows || `<tr><td colspan="5" class="rm-muted">No active debt accounts.</td></tr>`}</tbody>
               </table>
+            </div>`;
+  }
+
+  function patchForecastInPlace(fc) {
+    const leftEl = document.getElementById("fc-left-col");
+    const badgeEl = document.getElementById("fc-budget-badge");
+    const netEl = document.getElementById("fc-netpay-line");
+    if (!leftEl) return false;
+
+    const fp = fc.params || {};
+    const deficit = Number(fp.cashflow_surplus || 0) < 0;
+    leftEl.innerHTML = buildForecastLeftHtml(fc, state.forecastParams, "");
+    if (badgeEl) {
+      badgeEl.className = `rm-badge ${deficit ? "rm-badge-coral" : "rm-badge-green"}`;
+      badgeEl.textContent = deficit ? `Deficit ${fmtMoney(fp.cashflow_surplus)}` : `${fmtMoney(fp.monthly_debt_budget || 0)}/mo debt`;
+    }
+    if (netEl) {
+      netEl.innerHTML = `Net pay <strong style="color:#f8fafc;">${fmtMoney(fp.monthly_net_pay || 0)}/mo</strong> − estimates = <strong style="color:#34d399;">${fmtMoney(fp.extra_monthly || 0)}/mo extra</strong>`;
+    }
+    bindForecastChartHover();
+    leftEl.querySelectorAll("[data-gp-mode]").forEach((b) => b.addEventListener("click", () => {
+      state.forecastChartMode = b.dataset.gpMode;
+      patchForecastInPlace(state.forecast);
+    }));
+    document.getElementById("btn-open-add-debt")?.addEventListener("click", () => { state.addingDebt = !state.addingDebt; render(); });
+    return true;
+  }
+
+  function renderForecast(snap) {
+    const fc = state.forecast;
+    const p = state.forecastParams;
+    const savedPlan = snap.payoff_plan || null;
+
+    if (!fc) {
+      setTimeout(() => loadForecast(), 10);
+      return `<div class="rm-card"><p class="rm-muted">Running Gaussian Process debt &amp; wealth optimization…</p></div>`;
+    }
+
+    const fp = fc.params || {};
+    const deficit = Number(fp.cashflow_surplus || 0) < 0;
+
+    const customRows = (p.custom_items || []).map((ci, idx) => `
+      <div style="display:flex;align-items:center;justify-content:space-between;background:#1c2029;border:1px solid #282d3a;border-radius:10px;padding:7px 10px;font-size:12.5px;">
+        <span>${esc(ci.name)}</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <strong class="num">${fmtMoney(ci.amount)}/mo</strong>
+          <button class="rm-icon-btn btn-del-custom" data-cidx="${idx}" style="width:22px;height:22px;font-size:11px;">✕</button>
+        </div>
+      </div>
+    `).join("");
+
+    const addDebtBox = state.addingDebt ? `
+      <div class="rm-card" style="margin-bottom:14px;">
+        <div class="rm-card-title" style="margin-bottom:10px;">Add Debt Account</div>
+        <div class="rm-form-grid">
+          <div class="rm-field"><label>Name</label><input class="rm-input" id="nd-name" placeholder="Account name"/></div>
+          <div class="rm-field"><label>Category</label><select class="rm-select" id="nd-cat"><option>Credit Card</option><option>Student Loan</option><option>Personal Loan</option></select></div>
+          <div class="rm-field"><label>Balance ($)</label><input class="rm-input" id="nd-bal" type="number" step="0.01"/></div>
+          <div class="rm-field"><label>APR (%)</label><input class="rm-input" id="nd-apr" type="number" step="0.01"/></div>
+          <div class="rm-field"><label>Min/mo ($)</label><input class="rm-input" id="nd-min" type="number" step="0.01"/></div>
+        </div>
+        <div style="margin-top:12px;display:flex;gap:8px;">
+          <button class="rm-btn-pill rm-btn-primary" id="btn-save-debt">Save</button>
+          <button class="rm-btn-pill" id="btn-cancel-debt">Cancel</button>
+        </div>
+      </div>
+    ` : "";
+
+    return `
+      <div class="rm-stack">
+        ${savedPlan ? `
+          <div class="rm-card" style="border-color:rgba(52,211,153,0.38);background:rgba(52,211,153,0.06);padding:14px 20px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:13.5px;">
+              <div>
+                <span class="rm-badge rm-badge-green" style="margin-right:8px;">Saved Payoff Plan</span>
+                <strong>${esc(savedPlan.strategy.toUpperCase())}</strong> • Debt Budget <strong>${fmtMoney(savedPlan.monthly_debt_budget || 0)}/mo</strong> → Debt-Free <strong style="color:#34d399;">${esc(savedPlan.debt_free_date)}</strong>
+              </div>
+              <span class="rm-muted" style="font-size:12px;">Saved ${esc(savedPlan.saved_at || "")}</span>
             </div>
+          </div>
+        ` : ""}
+
+        <div class="rm-grid-2-wide">
+          <div class="rm-stack" id="fc-left-col">
+            ${buildForecastLeftHtml(fc, p, addDebtBox)}
           </div>
 
           <!-- Right Column: Monthly Estimates & Payoff Plan -->
           <div class="rm-card">
             <div class="rm-card-header">
               <div class="rm-card-title">Monthly Estimates</div>
-              <span class="rm-badge ${deficit ? "rm-badge-coral" : "rm-badge-green"}">
+              <span class="rm-badge ${deficit ? "rm-badge-coral" : "rm-badge-green"}" id="fc-budget-badge">
                 ${deficit ? `Deficit ${fmtMoney(fp.cashflow_surplus)}` : `${fmtMoney(fp.monthly_debt_budget || 0)}/mo debt`}
               </span>
             </div>
-            <div class="rm-muted" style="margin-bottom:14px;font-size:12.5px;">
+            <div class="rm-muted" id="fc-netpay-line" style="margin-bottom:14px;font-size:12.5px;">
               Net pay <strong style="color:#f8fafc;">${fmtMoney(fp.monthly_net_pay || 0)}/mo</strong> − estimates = <strong style="color:#34d399;">${fmtMoney(fp.extra_monthly || 0)}/mo extra</strong>
             </div>
             <div class="rm-stack" style="gap:12px;">
               <div class="rm-segmented" style="width:100%;">
                 <button class="rm-seg-btn ${p.strategy === "avalanche" ? "active" : ""}" style="flex:1;" data-fc-strat="avalanche">Avalanche (Optimal)</button>
                 <button class="rm-seg-btn ${p.strategy === "snowball" ? "active" : ""}" style="flex:1;" data-fc-strat="snowball">Snowball</button>
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:13px;"><span>Base Salary / Year</span><strong class="num" id="fc-salary-lbl" style="color:#34d399;">${fmtMoney(p.gross_annual || 135000)}/yr</strong></div>
+                <input type="range" class="rm-slider" id="fc-salary" min="50000" max="400000" step="2500" value="${p.gross_annual || 135000}"/>
               </div>
               <div>
                 <div style="display:flex;justify-content:space-between;font-size:13px;"><span>Rent / Housing</span><strong class="num" id="fc-rent-lbl">${fmtMoney(p.est_rent)}/mo</strong></div>
@@ -1598,14 +1646,20 @@
       const el = document.getElementById(id);
       if (!el) return;
       el.addEventListener("input", (e) => {
+        const v = Number(e.target.value);
         const l = document.getElementById(lblId);
-        if (l) l.textContent = fmt(Number(e.target.value));
+        if (l) l.textContent = fmt(v);
+        state.forecastParams[key] = v;
+        // Live-reactive update while dragging (fast 120-trial in-place patch — never interrupts drag!)
+        scheduleForecast(60, { patchOnly: true, trials: 120 });
       });
       el.addEventListener("change", (e) => {
         state.forecastParams[key] = Number(e.target.value);
-        scheduleForecast(160);
+        // High-precision 400-trial pass on slider release
+        scheduleForecast(20, { patchOnly: true, trials: 400 });
       });
     };
+    bindSlider("fc-salary", "fc-salary-lbl", "gross_annual", (v) => `${fmtMoney(v)}/yr`);
     bindSlider("fc-rent", "fc-rent-lbl", "est_rent", (v) => `${fmtMoney(v)}/mo`);
     bindSlider("fc-food", "fc-food-lbl", "est_food", (v) => `${fmtMoney(v)}/mo`);
     bindSlider("fc-util", "fc-util-lbl", "est_utilities", (v) => `${fmtMoney(v)}/mo`);
