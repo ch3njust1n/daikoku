@@ -71,6 +71,13 @@ data class ChatMessage(
     val artifactsJson: String = "",
 )
 
+data class ChatThread(
+    val id: Long,
+    val title: String,
+    val messageCount: Int = 0,
+    val updatedAt: String = "",
+)
+
 data class ChatAttachmentDraft(
     val name: String,
     val mimeType: String,

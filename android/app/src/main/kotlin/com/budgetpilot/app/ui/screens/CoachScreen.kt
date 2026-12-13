@@ -18,7 +18,16 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import com.budgetpilot.app.data.ChatThread
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -443,6 +452,8 @@ private fun HtmlVisualizationCard(
 @Composable
 fun CoachScreen(
     messages: List<ChatMessage>,
+    threads: List<ChatThread> = emptyList(),
+    activeThreadId: Long = 0L,
     pendingActions: List<PendingAgentAction> = emptyList(),
     isBusy: Boolean,
     isVoiceListening: Boolean = false,
@@ -450,6 +461,10 @@ fun CoachScreen(
     speechState: String = "idle",
     speakingText: String = "",
     onSendChat: (String, Boolean, List<ChatAttachmentDraft>) -> Unit,
+    onSelectThread: (Long) -> Unit = {},
+    onCreateThread: () -> Unit = {},
+    onRenameThread: (Long, String) -> Unit = { _, _ -> },
+    onDeleteThread: (Long) -> Unit = {},
     onExecuteWidgetAction: (String) -> Unit,
     onConfirmAllActions: (List<Long>) -> Unit = {},
     onCancelAllActions: (List<Long>) -> Unit = {},
@@ -462,6 +477,9 @@ fun CoachScreen(
     var input by remember { mutableStateOf("") }
     var replyingTo by remember { mutableStateOf<ChatMessage?>(null) }
     var pendingAttachments by remember { mutableStateOf<List<ChatAttachmentDraft>>(emptyList()) }
+    var showThreadsDialog by remember { mutableStateOf(false) }
+    var renamingThread by remember { mutableStateOf<ChatThread?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
     val filePicker = rememberLauncherForActivityResult(
@@ -506,11 +524,180 @@ fun CoachScreen(
         }
     }
 
+    val activeThread = threads.firstOrNull { it.id == activeThreadId } ?: threads.firstOrNull()
+
+    if (showThreadsDialog) {
+        AlertDialog(
+            onDismissRequest = { showThreadsDialog = false },
+            containerColor = SurfaceWhite,
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Chats", color = InkPrimary, style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = {
+                        showThreadsDialog = false
+                        onCreateThread()
+                    }) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text(" New Chat")
+                    }
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (threads.isEmpty()) {
+                        Text("No chats yet.", color = InkSecondary, style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        threads.forEach { t ->
+                            val selected = t.id == activeThreadId
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) BrandAccentSoft else SurfaceTint,
+                                border = BorderStroke(1.dp, if (selected) BrandAccent.copy(alpha = 0.5f) else BorderHairline),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        showThreadsDialog = false
+                                        onSelectThread(t.id)
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = t.title,
+                                            color = InkPrimary,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "${t.messageCount} messages",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = InkSecondary,
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            renamingThread = t
+                                            renameDraft = t.title
+                                        },
+                                        modifier = Modifier.size(30.dp),
+                                    ) {
+                                        Icon(Icons.Default.Edit, contentDescription = "Rename", tint = InkSecondary, modifier = Modifier.size(16.dp))
+                                    }
+                                    IconButton(
+                                        onClick = { onDeleteThread(t.id) },
+                                        modifier = Modifier.size(30.dp),
+                                    ) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Delete", tint = AlertRed, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showThreadsDialog = false }) { Text("Close") }
+            },
+        )
+    }
+
+    renamingThread?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renamingThread = null },
+            containerColor = SurfaceWhite,
+            title = { Text("Rename Chat", color = InkPrimary) },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { renameDraft = it },
+                    singleLine = true,
+                    label = { Text("Chat title") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val next = renameDraft.trim()
+                        if (next.isNotBlank()) onRenameThread(target.id, next)
+                        renamingThread = null
+                    },
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingThread = null }) { Text("Cancel") }
+            },
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
     ) {
+        // Sleek Thread Switcher Bar (Switch / Rename / Delete / + New Chat)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 2.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = SurfaceWhite,
+                border = BorderStroke(1.dp, BorderHairline),
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { showThreadsDialog = true },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = activeThread?.title ?: "Main Chat",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = InkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        Icons.Default.KeyboardArrowDown,
+                        contentDescription = "Switch chats",
+                        tint = InkSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.size(8.dp))
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = BrandAccent,
+                modifier = Modifier.clickable { onCreateThread() },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "New chat", tint = Color.White, modifier = Modifier.size(16.dp))
+                    Text("New", style = MaterialTheme.typography.labelMedium, color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
         if (messages.isEmpty()) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {

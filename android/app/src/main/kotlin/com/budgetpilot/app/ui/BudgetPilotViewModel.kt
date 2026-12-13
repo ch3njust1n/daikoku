@@ -13,6 +13,7 @@ import java.net.URL
 import java.net.URLEncoder
 import com.budgetpilot.app.data.BudgetPilotDbHelper
 import com.budgetpilot.app.data.ChatAttachmentDraft
+import com.budgetpilot.app.data.ChatThread
 import com.budgetpilot.app.data.DashboardSnapshot
 import com.budgetpilot.app.data.DebtAccount
 import com.budgetpilot.app.data.PlaidClient
@@ -71,6 +72,12 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
 
     private val _pendingActions = MutableStateFlow<List<PendingAgentAction>>(emptyList())
     val pendingActions: StateFlow<List<PendingAgentAction>> = _pendingActions.asStateFlow()
+
+    private val _chatThreads = MutableStateFlow<List<ChatThread>>(emptyList())
+    val chatThreads: StateFlow<List<ChatThread>> = _chatThreads.asStateFlow()
+
+    private val _activeThreadId = MutableStateFlow(0L)
+    val activeThreadId: StateFlow<Long> = _activeThreadId.asStateFlow()
 
     private val _weeklyReport = MutableStateFlow<WeeklyReportSummary?>(null)
     val weeklyReport: StateFlow<WeeklyReportSummary?> = _weeklyReport.asStateFlow()
@@ -217,14 +224,33 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
         return out
     }
 
-    private fun syncChatFromServerQuietly() {
+    private fun parseChatThreads(arr: JSONArray?): List<ChatThread> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<ChatThread>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optLong("id", 0L)
+            if (id <= 0L) continue
+            out += ChatThread(
+                id = id,
+                title = o.optString("title", "New Chat").ifBlank { "New Chat" },
+                messageCount = o.optInt("message_count", 0),
+                updatedAt = o.optString("updated_at", ""),
+            )
+        }
+        return out
+    }
+
+    private fun syncChatFromServerQuietly(threadIdOverride: Long? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             val s = db.getSettings()
             if (s.cdcServerUrl.isBlank()) return@launch
+            val tid = threadIdOverride ?: _activeThreadId.value
+            val query = if (tid > 0L) "/api/chat?thread_id=$tid" else "/api/chat"
             runCatching {
                 val res = ServerClient.request(
                     settings = s,
-                    pathWithQuery = "/api/chat",
+                    pathWithQuery = query,
                     method = "GET",
                     connectTimeoutMs = 5_000,
                     readTimeoutMs = 8_000,
@@ -234,12 +260,106 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                     if (obj.has("agent_typing")) {
                         CdcSyncService.setRemoteAgentTyping(obj.optBoolean("agent_typing", false))
                     }
+                    val threads = parseChatThreads(obj.optJSONArray("threads"))
+                    if (threads.isNotEmpty()) _chatThreads.value = threads
+                    val serverTid = obj.optLong("thread_id", 0L)
+                    if (serverTid > 0L) _activeThreadId.value = serverTid
                     val arr = obj.optJSONArray("messages")
                     if (arr != null) {
                         db.syncChatMessagesFromServer(arr)
                         _snapshot.value = db.buildSnapshot()
                     }
                     _pendingActions.value = parsePendingActions(obj.optJSONArray("pending_actions"))
+                }
+            }
+        }
+    }
+
+    fun selectChatThread(threadId: Long) {
+        if (threadId <= 0L || threadId == _activeThreadId.value) return
+        _activeThreadId.value = threadId
+        syncChatFromServerQuietly(threadId)
+    }
+
+    fun createChatThread(title: String = "New Chat") {
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = db.getSettings()
+            if (s.cdcServerUrl.isBlank()) return@launch
+            runCatching {
+                val res = ServerClient.request(
+                    settings = s,
+                    pathWithQuery = "/api/chats",
+                    method = "POST",
+                    jsonBody = JSONObject().put("title", title.ifBlank { "New Chat" }).toString(),
+                    connectTimeoutMs = 5_000,
+                    readTimeoutMs = 10_000,
+                    retryOnReadTimeout = false,
+                )
+                if (res.isSuccess) {
+                    val obj = JSONObject(res.body)
+                    val threads = parseChatThreads(obj.optJSONArray("threads"))
+                    if (threads.isNotEmpty()) _chatThreads.value = threads
+                    val newId = obj.optLong("thread_id", 0L)
+                    if (newId > 0L) _activeThreadId.value = newId
+                    db.clearChat()
+                    _snapshot.value = db.buildSnapshot()
+                }
+            }
+        }
+    }
+
+    fun renameChatThread(threadId: Long, newTitle: String) {
+        val clean = newTitle.trim()
+        if (threadId <= 0L || clean.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = db.getSettings()
+            if (s.cdcServerUrl.isBlank()) return@launch
+            runCatching {
+                val res = ServerClient.request(
+                    settings = s,
+                    pathWithQuery = "/api/chats/$threadId",
+                    method = "PUT",
+                    jsonBody = JSONObject().put("title", clean).toString(),
+                    connectTimeoutMs = 5_000,
+                    readTimeoutMs = 10_000,
+                    retryOnReadTimeout = false,
+                )
+                if (res.isSuccess) {
+                    val obj = JSONObject(res.body)
+                    val threads = parseChatThreads(obj.optJSONArray("threads"))
+                    if (threads.isNotEmpty()) _chatThreads.value = threads
+                    _message.value = "Chat renamed"
+                }
+            }
+        }
+    }
+
+    fun deleteChatThread(threadId: Long) {
+        if (threadId <= 0L) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = db.getSettings()
+            if (s.cdcServerUrl.isBlank()) return@launch
+            runCatching {
+                val res = ServerClient.request(
+                    settings = s,
+                    pathWithQuery = "/api/chats/$threadId",
+                    method = "DELETE",
+                    connectTimeoutMs = 5_000,
+                    readTimeoutMs = 10_000,
+                    retryOnReadTimeout = false,
+                )
+                if (res.isSuccess) {
+                    val obj = JSONObject(res.body)
+                    val threads = parseChatThreads(obj.optJSONArray("threads"))
+                    _chatThreads.value = threads
+                    val nextId = obj.optLong("active_thread_id", threads.firstOrNull()?.id ?: 0L)
+                    _activeThreadId.value = nextId
+                    val arr = obj.optJSONArray("messages")
+                    if (arr != null) {
+                        db.syncChatMessagesFromServer(arr)
+                        _snapshot.value = db.buildSnapshot()
+                    }
+                    _message.value = "Chat deleted"
                 }
             }
         }
@@ -842,6 +962,9 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                         val reqObj = JSONObject()
                             .put("message", clean)
                             .put("client_msg_id", clientMsgId)
+                        if (_activeThreadId.value > 0L) {
+                            reqObj.put("thread_id", _activeThreadId.value)
+                        }
                         if (attachments.isNotEmpty()) {
                             reqObj.put(
                                 "attachments",
@@ -875,6 +998,10 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                             if (resp.has("pending_actions")) {
                                 _pendingActions.value = parsePendingActions(resp.optJSONArray("pending_actions"))
                             }
+                            val threads = parseChatThreads(resp.optJSONArray("threads"))
+                            if (threads.isNotEmpty()) _chatThreads.value = threads
+                            val respTid = resp.optLong("thread_id", 0L)
+                            if (respTid > 0L) _activeThreadId.value = respTid
                             val serverMsgs = resp.optJSONArray("messages")
                             if (serverMsgs != null) {
                                 db.syncChatMessagesFromServer(serverMsgs)

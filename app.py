@@ -823,10 +823,23 @@ def make_handler(db: FinanceDB, server_port: int):
                 limit = int(qs.get("limit", ["300"])[0])
                 return self._send_json({"transactions": db.list_transactions(limit=limit, category=cat)})
 
+            if path == "/api/chats":
+                threads = db.list_chat_threads(limit=50)
+                return self._send_json({"threads": threads, "active_thread_id": threads[0]["id"] if threads else 1})
+
             if path == "/api/chat":
+                threads = db.list_chat_threads(limit=50)
+                tid_raw = (qs.get("thread_id", [""])[0] or "").strip()
+                valid_ids = {int(t["id"]) for t in threads}
+                if tid_raw.isdigit() and int(tid_raw) in valid_ids:
+                    tid = int(tid_raw)
+                else:
+                    tid = int(threads[0]["id"]) if threads else db.get_default_thread_id()
                 return self._send_json(
                     {
-                        "messages": db.list_chat_messages(limit=80),
+                        "thread_id": tid,
+                        "threads": threads,
+                        "messages": db.list_chat_messages(limit=80, thread_id=tid),
                         "pending_actions": db.list_pending_actions(limit=30),
                         "agent_typing": _is_agent_typing(),
                     }
@@ -1066,9 +1079,24 @@ def make_handler(db: FinanceDB, server_port: int):
                     snapshot["notification_logs"] = db.list_notification_logs(limit=25)
                     return self._send_json({"transaction": tx, "alert": alert, "snapshot": snapshot}, status=201)
 
+                if path == "/api/chats":
+                    title = str(body.get("title") or "New Chat").strip() or "New Chat"
+                    created = db.create_chat_thread(title)
+                    return self._send_json(
+                        {
+                            "thread": created,
+                            "thread_id": created["id"],
+                            "threads": db.list_chat_threads(limit=50),
+                            "messages": [],
+                        },
+                        status=201,
+                    )
+
                 if path == "/api/chat":
                     user_msg = str(body.get("message") or "").strip()
                     client_msg_id = str(body.get("client_msg_id") or "").strip()
+                    tid_in = body.get("thread_id")
+                    tid = int(tid_in) if tid_in is not None and str(tid_in).isdigit() else db.get_default_thread_id()
                     raw_attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
                     if not user_msg and not raw_attachments:
                         return self._send_json({"error": "Message or attachment required"}, status=400)
@@ -1076,11 +1104,13 @@ def make_handler(db: FinanceDB, server_port: int):
                         names = ", ".join(str(a.get("name") or "file") for a in raw_attachments[:3])
                         user_msg = f"Please analyze the attached file(s): {names}"
                     if _is_duplicate_chat_request(client_msg_id, user_msg, db):
-                        msgs = db.list_chat_messages(limit=80)
+                        msgs = db.list_chat_messages(limit=80, thread_id=tid)
                         last_asst = next((m for m in reversed(msgs) if m.get("role") == "assistant"), None)
                         return self._send_json(
                             {
                                 "deduplicated": True,
+                                "thread_id": tid,
+                                "threads": db.list_chat_threads(limit=50),
                                 "reply": last_asst,
                                 "messages": msgs,
                                 "pending_actions": db.list_pending_actions(limit=30),
@@ -1088,11 +1118,11 @@ def make_handler(db: FinanceDB, server_port: int):
                             }
                         )
                     internal_atts, public_atts = _save_chat_attachments(raw_attachments)
-                    history = db.list_chat_messages(limit=20)
+                    history = db.list_chat_messages(limit=20, thread_id=tid)
                     _set_agent_run_delta(1, db)
                     try:
                         user_art = json.dumps({"attachments": public_atts}) if public_atts else ""
-                        db.add_chat_message("user", user_msg, artifacts_json=user_art)
+                        db.add_chat_message("user", user_msg, artifacts_json=user_art, thread_id=tid)
                         reply, model_used, artifacts = run_coach_agent(
                             user_msg,
                             history,
@@ -1106,13 +1136,16 @@ def make_handler(db: FinanceDB, server_port: int):
                             reply,
                             model=model_used,
                             artifacts_json=json.dumps(artifacts),
+                            thread_id=tid,
                         )
                     finally:
                         _set_agent_run_delta(-1, db)
                     return self._send_json(
                         {
+                            "thread_id": tid,
+                            "threads": db.list_chat_threads(limit=50),
                             "reply": saved_reply,
-                            "messages": db.list_chat_messages(limit=80),
+                            "messages": db.list_chat_messages(limit=80, thread_id=tid),
                             "pending_actions": db.list_pending_actions(limit=30),
                             "snapshot": build_full_snapshot(db, server_port),
                         }
@@ -1618,6 +1651,17 @@ def make_handler(db: FinanceDB, server_port: int):
             if not self._enforce_policy(path, qs=qs, body=body):
                 return
 
+            m_chat = re.match(r"^/api/chats/(\d+)$", path)
+            if m_chat:
+                tid = int(m_chat.group(1))
+                title = str(body.get("title") or "").strip()
+                if not title:
+                    return self._send_json({"error": "Title cannot be empty"}, status=400)
+                updated = db.rename_chat_thread(tid, title)
+                if not updated:
+                    return self._send_json({"error": "Chat not found"}, status=404)
+                return self._send_json({"thread": updated, "threads": db.list_chat_threads(limit=50)})
+
             m = re.match(r"^/api/debts/(\d+)$", path)
             if m:
                 debt_id = int(m.group(1))
@@ -1645,9 +1689,24 @@ def make_handler(db: FinanceDB, server_port: int):
                 ok = db.delete_transaction(int(m_tx.group(1)))
                 return self._send_json({"deleted": ok, "snapshot": build_full_snapshot(db, server_port)})
 
+            m_chat_del = re.match(r"^/api/chats/(\d+)$", path)
+            if m_chat_del:
+                tid = int(m_chat_del.group(1))
+                deleted, next_id = db.delete_chat_thread(tid)
+                return self._send_json(
+                    {
+                        "deleted": deleted,
+                        "active_thread_id": next_id,
+                        "threads": db.list_chat_threads(limit=50),
+                        "messages": db.list_chat_messages(limit=80, thread_id=next_id),
+                    }
+                )
+
             if path == "/api/chat":
-                db.clear_chat()
-                return self._send_json({"cleared": True, "messages": []})
+                tid_raw = (qs.get("thread_id", [""])[0] or "").strip()
+                tid = int(tid_raw) if tid_raw.isdigit() else db.get_default_thread_id()
+                db.clear_chat(thread_id=tid)
+                return self._send_json({"cleared": True, "thread_id": tid, "messages": []})
 
             return self._send_json({"error": f"Unknown DELETE endpoint: {path}"}, status=404)
 

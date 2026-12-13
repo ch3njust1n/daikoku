@@ -460,15 +460,55 @@ class FinanceDB:
                     VALUES ('weekly_reports', 'UPDATE', CAST(NEW.id AS TEXT), json_object('week_start', NEW.week_start, 'week_end', NEW.week_end, 'status', NEW.status));
                 END;
 
+                CREATE TABLE IF NOT EXISTS chat_threads (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL DEFAULT 'New Chat',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_chat_thread_insert
+                AFTER INSERT ON chat_threads
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES ('chat_threads', 'INSERT', CAST(NEW.id AS TEXT), json_object('id', NEW.id, 'title', NEW.title));
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_chat_thread_update
+                AFTER UPDATE ON chat_threads
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES ('chat_threads', 'UPDATE', CAST(NEW.id AS TEXT), json_object('id', NEW.id, 'title', NEW.title));
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_chat_thread_delete
+                AFTER DELETE ON chat_threads
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES ('chat_threads', 'DELETE', CAST(OLD.id AS TEXT), json_object('id', OLD.id));
+                END;
+
                 CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_actions(status);
                 CREATE INDEX IF NOT EXISTS idx_tx_date_amt ON transactions(date, amount);
                 """
             )
 
-            # Auto-migrate chat_messages.artifacts_json
+            # Auto-migrate chat_messages.artifacts_json & chat_messages.thread_id
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(chat_messages)").fetchall()}
             if "artifacts_json" not in cols:
                 conn.execute("ALTER TABLE chat_messages ADD COLUMN artifacts_json TEXT NOT NULL DEFAULT ''")
+            if "thread_id" not in cols:
+                conn.execute("ALTER TABLE chat_messages ADD COLUMN thread_id INTEGER NOT NULL DEFAULT 1")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_thread ON chat_messages(thread_id, id)")
+
+            # Ensure at least one chat thread exists so legacy messages stay in Main Chat (#1)
+            t_cnt = conn.execute("SELECT COUNT(*) AS c FROM chat_threads").fetchone()["c"]
+            if t_cnt == 0:
+                now_ts = datetime.now().isoformat(timespec="seconds")
+                conn.execute(
+                    "INSERT INTO chat_threads (id, title, created_at, updated_at) VALUES (1, 'Main Chat', ?, ?)",
+                    (now_ts, now_ts),
+                )
 
             # Auto-migrate legacy single plaid_access_token into plaid_items
             tok_row = conn.execute("SELECT value FROM settings WHERE key = 'plaid_access_token'").fetchone()
@@ -943,34 +983,148 @@ class FinanceDB:
             return cur.rowcount > 0
 
     # ------------------------------------------------------------------
-    # Chat & Daily Summaries
+    # Chat Threads, Chat Messages & Daily Summaries
     # ------------------------------------------------------------------
-    def list_chat_messages(self, limit: int = 60) -> List[Dict[str, Any]]:
+    def _ensure_default_thread(self, conn: sqlite3.Connection) -> int:
+        row = conn.execute("SELECT id FROM chat_threads ORDER BY updated_at DESC, id DESC LIMIT 1").fetchone()
+        if row:
+            return int(row["id"])
+        now = datetime.now().isoformat(timespec="seconds")
+        cur = conn.execute(
+            "INSERT INTO chat_threads (title, created_at, updated_at) VALUES ('Main Chat', ?, ?)",
+            (now, now),
+        )
+        return int(cur.lastrowid)
+
+    def get_default_thread_id(self) -> int:
         with self._connect() as conn:
+            return self._ensure_default_thread(conn)
+
+    def list_chat_threads(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            self._ensure_default_thread(conn)
             rows = conn.execute(
-                "SELECT * FROM (SELECT * FROM chat_messages ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+                """
+                SELECT
+                    t.id,
+                    t.title,
+                    t.created_at,
+                    t.updated_at,
+                    (SELECT COUNT(*) FROM chat_messages m WHERE m.thread_id = t.id) AS message_count,
+                    COALESCE(
+                        (SELECT substr(m.content, 1, 80) FROM chat_messages m WHERE m.thread_id = t.id ORDER BY m.id DESC LIMIT 1),
+                        ''
+                    ) AS preview
+                FROM chat_threads t
+                ORDER BY t.updated_at DESC, t.id DESC
+                LIMIT ?
+                """,
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def add_chat_message(
-        self, role: str, content: str, model: str = "", artifacts_json: str = ""
-    ) -> Dict[str, Any]:
+    def create_chat_thread(self, title: str = "New Chat") -> Dict[str, Any]:
+        clean = (title or "New Chat").strip()[:80] or "New Chat"
         now = datetime.now().isoformat(timespec="seconds")
         with self._connect() as conn:
             cur = conn.execute(
-                "INSERT INTO chat_messages (role, content, model, created_at, artifacts_json) VALUES (?, ?, ?, ?, ?)",
-                (role, content, model, now, artifacts_json or ""),
+                "INSERT INTO chat_threads (title, created_at, updated_at) VALUES (?, ?, ?)",
+                (clean, now, now),
             )
+            tid = int(cur.lastrowid)
+            return {
+                "id": tid,
+                "title": clean,
+                "created_at": now,
+                "updated_at": now,
+                "message_count": 0,
+                "preview": "",
+            }
+
+    def rename_chat_thread(self, thread_id: int, title: str) -> Optional[Dict[str, Any]]:
+        clean = (title or "").strip()[:80]
+        if not clean:
+            return None
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE chat_threads SET title = ?, updated_at = ? WHERE id = ?",
+                (clean, now, int(thread_id)),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM chat_threads WHERE id = ?", (int(thread_id),)).fetchone()
+            return dict(row) if row else None
+
+    def delete_chat_thread(self, thread_id: int) -> Tuple[bool, int]:
+        """Delete a chat thread and its messages; returns (deleted, next_active_thread_id)."""
+        tid = int(thread_id)
+        with self._connect() as conn:
+            conn.execute("DELETE FROM chat_messages WHERE thread_id = ?", (tid,))
+            cur = conn.execute("DELETE FROM chat_threads WHERE id = ?", (tid,))
+            next_id = self._ensure_default_thread(conn)
+            return cur.rowcount > 0, next_id
+
+    def list_chat_messages(self, limit: int = 60, thread_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            tid = int(thread_id) if thread_id is not None else self._ensure_default_thread(conn)
+            rows = conn.execute(
+                "SELECT * FROM (SELECT * FROM chat_messages WHERE thread_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+                (tid, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def add_chat_message(
+        self,
+        role: str,
+        content: str,
+        model: str = "",
+        artifacts_json: str = "",
+        thread_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            tid = int(thread_id) if thread_id is not None else self._ensure_default_thread(conn)
+            # Ensure target thread exists
+            trow = conn.execute("SELECT id, title FROM chat_threads WHERE id = ?", (tid,)).fetchone()
+            if not trow:
+                tid = self._ensure_default_thread(conn)
+                trow = conn.execute("SELECT id, title FROM chat_threads WHERE id = ?", (tid,)).fetchone()
+
+            cur = conn.execute(
+                "INSERT INTO chat_messages (role, content, model, created_at, artifacts_json, thread_id) VALUES (?, ?, ?, ?, ?, ?)",
+                (role, content, model, now, artifacts_json or "", tid),
+            )
+            # Auto-title a fresh "New Chat" from the first user prompt
+            if role == "user" and trow and str(trow["title"]).strip().lower() == "new chat":
+                first_line = " ".join(str(content or "").splitlines()[0].split()).strip()
+                if first_line.startswith("> "):
+                    first_line = " ".join(str(content or "").split("\n\n", 1)[-1].split()).strip()
+                auto_title = (first_line[:44].rstrip(" ,.;:-") + ("…" if len(first_line) > 44 else "")) or "New Chat"
+                conn.execute(
+                    "UPDATE chat_threads SET title = ?, updated_at = ? WHERE id = ?",
+                    (auto_title, now, tid),
+                )
+            else:
+                conn.execute("UPDATE chat_threads SET updated_at = ? WHERE id = ?", (now, tid))
+
             row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (cur.lastrowid,)).fetchone()
             return dict(row)
 
-    def clear_chat(self) -> None:
+    def clear_chat(self, thread_id: Optional[int] = None) -> None:
         with self._connect() as conn:
-            conn.execute("DELETE FROM chat_messages")
-            conn.execute(
-                "INSERT INTO cdc_events (table_name, op, record_id, payload_json) VALUES ('chat_messages', 'CLEAR', 'all', '{}')"
-            )
+            if thread_id is not None:
+                tid = int(thread_id)
+                conn.execute("DELETE FROM chat_messages WHERE thread_id = ?", (tid,))
+                conn.execute(
+                    "INSERT INTO cdc_events (table_name, op, record_id, payload_json) VALUES ('chat_messages', 'CLEAR', ?, '{}')",
+                    (str(tid),),
+                )
+            else:
+                conn.execute("DELETE FROM chat_messages")
+                conn.execute(
+                    "INSERT INTO cdc_events (table_name, op, record_id, payload_json) VALUES ('chat_messages', 'CLEAR', 'all', '{}')"
+                )
 
     def list_daily_summaries(self, limit: int = 30) -> List[Dict[str, Any]]:
         with self._connect() as conn:

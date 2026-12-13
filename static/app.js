@@ -2,6 +2,8 @@
   const state = {
     view: "home",
     snap: null,
+    chatThreads: [],
+    activeThreadId: null,
     chatMessages: [],
     pendingActions: [],
     remoteAgentTyping: false,
@@ -203,6 +205,8 @@
         api("/api/chat").catch(() => ({ messages: [] })),
       ]);
       state.snap = snap;
+      state.chatThreads = chat.threads || [];
+      state.activeThreadId = chat.thread_id || (state.chatThreads[0] && state.chatThreads[0].id) || null;
       state.chatMessages = chat.messages || [];
       state.pendingActions = chat.pending_actions || [];
       state.remoteAgentTyping = !!chat.agent_typing;
@@ -301,9 +305,12 @@
         try { ev = JSON.parse(e.data); } catch (_) { return; }
         if (!ev || !ev.table_name) return;
 
-        if (ev.table_name === "chat_messages" || ev.table_name === "pending_actions") {
+        if (ev.table_name === "chat_messages" || ev.table_name === "pending_actions" || ev.table_name === "chat_threads") {
           try {
-            const chat = await api("/api/chat");
+            const q = state.activeThreadId ? `?thread_id=${encodeURIComponent(state.activeThreadId)}` : "";
+            const chat = await api(`/api/chat${q}`);
+            state.chatThreads = chat.threads || state.chatThreads;
+            state.activeThreadId = chat.thread_id || state.activeThreadId;
             state.chatMessages = chat.messages || [];
             state.pendingActions = chat.pending_actions || [];
             if (typeof chat.agent_typing === "boolean") state.remoteAgentTyping = chat.agent_typing;
@@ -1191,15 +1198,33 @@
           </div>`).join("")}
       </div>` : "";
 
+    const threads = state.chatThreads || [];
+    const threadBar = `
+      <div class="rm-thread-bar">
+        <button type="button" class="rm-btn-pill rm-btn-primary" id="btn-new-chat" style="padding:5px 11px;font-size:12px;flex-shrink:0;">+ New Chat</button>
+        ${threads.map((t) => {
+          const isActive = Number(t.id) === Number(state.activeThreadId);
+          return `
+            <div class="rm-thread-pill ${isActive ? "active" : ""}" data-select-thread="${t.id}">
+              <span>${esc(t.title || "New Chat")}</span>
+              <span style="opacity:0.55;font-size:11px;">(${Number(t.message_count || 0)})</span>
+              <button type="button" class="rm-thread-act btn-rename-thread" data-thread-id="${t.id}" data-thread-title="${esc(t.title || "New Chat")}" title="Rename chat">✎</button>
+              <button type="button" class="rm-thread-act btn-delete-thread" data-thread-id="${t.id}" title="Delete chat">✕</button>
+            </div>`;
+        }).join("")}
+      </div>`;
+
     return `
       <div class="rm-card" id="agent-chat-card" style="display:flex;flex-direction:column;">
-        <div class="rm-card-header">
+        <div class="rm-card-header" style="margin-bottom:10px;">
           <div>
             <div class="rm-card-title">AI Financial Agent</div>
             <div class="rm-muted">SQL, Python, Forecasts, Files (PDF/Images/Text) &amp; Live Charts • Synced with mobile</div>
           </div>
-          <button class="rm-btn-pill" id="btn-clear-chat">Clear</button>
+          <button class="rm-btn-pill" id="btn-clear-chat" style="padding:6px 12px;font-size:12px;">Clear Thread</button>
         </div>
+
+        ${threadBar}
 
         <div class="rm-chat-list" id="chat-list">
           ${bubbles || `<div class="rm-muted">Ask anything — drop or attach PDFs, receipts, screenshots, CSVs, or text files, run Python simulations, visualize cash flow, or ask me to modify data (I'll always confirm first).</div>`}
@@ -1588,10 +1613,13 @@
             method: "POST",
             body: JSON.stringify({
               message: finalMsg,
+              thread_id: state.activeThreadId,
               client_msg_id: clientMsgId,
               attachments: attsToSend.map((a) => ({ name: a.name, mime_type: a.mime_type, data_base64: a.data_base64 })),
             }),
           });
+          if (res.threads) state.chatThreads = res.threads;
+          if (res.thread_id) state.activeThreadId = res.thread_id;
           state.chatMessages = res.messages || state.chatMessages;
           if (res.pending_actions) state.pendingActions = res.pending_actions;
           if (res.snapshot) state.snap = res.snapshot;
@@ -1656,8 +1684,61 @@
       state.expandedToolKey = state.expandedToolKey === b.dataset.toolKey ? null : b.dataset.toolKey;
       render();
     }));
+    document.getElementById("btn-new-chat")?.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/chats", { method: "POST", body: JSON.stringify({ title: "New Chat" }) });
+        state.chatThreads = res.threads || state.chatThreads;
+        state.activeThreadId = res.thread_id;
+        state.chatMessages = [];
+        state.replyingTo = null;
+        state.pendingAttachments = [];
+        render();
+        document.getElementById("chat-input")?.focus();
+      } catch (err) { toast(err.message); }
+    });
+    document.querySelectorAll("[data-select-thread]").forEach((el) => el.addEventListener("click", async (e) => {
+      if (e.target.closest(".btn-rename-thread") || e.target.closest(".btn-delete-thread")) return;
+      const tid = Number(el.dataset.selectThread);
+      if (!tid || tid === Number(state.activeThreadId)) return;
+      try {
+        const chat = await api(`/api/chat?thread_id=${tid}`);
+        state.activeThreadId = chat.thread_id || tid;
+        state.chatThreads = chat.threads || state.chatThreads;
+        state.chatMessages = chat.messages || [];
+        state.pendingActions = chat.pending_actions || state.pendingActions;
+        state.replyingTo = null;
+        render();
+      } catch (err) { toast(err.message); }
+    }));
+    document.querySelectorAll(".btn-rename-thread").forEach((b) => b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const tid = Number(b.dataset.threadId);
+      const cur = b.dataset.threadTitle || "New Chat";
+      const next = window.prompt("Rename chat:", cur);
+      if (!next || !next.trim() || next.trim() === cur) return;
+      try {
+        const res = await api(`/api/chats/${tid}`, { method: "PUT", body: JSON.stringify({ title: next.trim() }) });
+        state.chatThreads = res.threads || state.chatThreads;
+        toast("Chat renamed");
+        render();
+      } catch (err) { toast(err.message); }
+    }));
+    document.querySelectorAll(".btn-delete-thread").forEach((b) => b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const tid = Number(b.dataset.threadId);
+      if (!window.confirm("Delete this chat and its messages?")) return;
+      try {
+        const res = await api(`/api/chats/${tid}`, { method: "DELETE" });
+        state.chatThreads = res.threads || [];
+        state.activeThreadId = res.active_thread_id || (state.chatThreads[0] && state.chatThreads[0].id) || null;
+        state.chatMessages = res.messages || [];
+        toast("Chat deleted");
+        render();
+      } catch (err) { toast(err.message); }
+    }));
     document.getElementById("btn-clear-chat")?.addEventListener("click", async () => {
-      await api("/api/chat", { method: "DELETE" });
+      const q = state.activeThreadId ? `?thread_id=${state.activeThreadId}` : "";
+      await api(`/api/chat${q}`, { method: "DELETE" });
       state.chatMessages = [];
       render();
     });

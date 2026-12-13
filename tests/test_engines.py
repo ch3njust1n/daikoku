@@ -528,6 +528,24 @@ class TestHTTPAPI(unittest.TestCase):
         if os.path.exists(att_path):
             os.unlink(att_path)
 
+        # 4. Multi-chat thread CRUD (create, rename, isolate messages, delete)
+        code_t1, raw_t1 = self._req("POST", "/api/chats", {"title": "Tax Planning"})
+        self.assertEqual(code_t1, 201)
+        t1_id = json.loads(raw_t1)["thread_id"]
+
+        code_ren, raw_ren = self._req("PUT", f"/api/chats/{t1_id}", {"title": "2026 Tax Strategy"})
+        self.assertEqual(code_ren, 200)
+        self.assertEqual(json.loads(raw_ren)["thread"]["title"], "2026 Tax Strategy")
+
+        # Messages in new thread start empty and stay isolated from Main Chat
+        code_g, raw_g = self._req("GET", f"/api/chat?thread_id={t1_id}")
+        self.assertEqual(code_g, 200)
+        self.assertEqual(len(json.loads(raw_g)["messages"]), 0)
+
+        code_del, raw_del = self._req("DELETE", f"/api/chats/{t1_id}")
+        self.assertEqual(code_del, 200)
+        self.assertTrue(json.loads(raw_del)["deleted"])
+
 
 if __name__ == "__main__":
     unittest.main()

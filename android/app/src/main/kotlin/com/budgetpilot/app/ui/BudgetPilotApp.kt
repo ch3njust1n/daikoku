@@ -98,6 +98,8 @@ fun BudgetPilotApp(
     val speechEvent by viewModel.lastAssistantSpeech.collectAsState()
     val pendingActions by viewModel.pendingActions.collectAsState()
     val remoteAgentTyping by viewModel.remoteAgentTyping.collectAsState()
+    val chatThreads by viewModel.chatThreads.collectAsState()
+    val activeThreadId by viewModel.activeThreadId.collectAsState()
     val weeklyReport by viewModel.weeklyReport.collectAsState()
     val weeklyReportLoading by viewModel.weeklyReportLoading.collectAsState()
 
@@ -302,6 +304,8 @@ fun BudgetPilotApp(
                     )
                     else -> CoachScreen(
                         messages = current.chatMessages,
+                        threads = chatThreads,
+                        activeThreadId = activeThreadId,
                         pendingActions = pendingActions,
                         isBusy = isBusy || remoteAgentTyping,
                         isVoiceListening = isVoiceListening,
@@ -309,6 +313,10 @@ fun BudgetPilotApp(
                         speechState = speechState,
                         speakingText = speakingText,
                         onSendChat = { msg, speak, atts -> viewModel.sendChat(msg, speak, atts) },
+                        onSelectThread = { viewModel.selectChatThread(it) },
+                        onCreateThread = { viewModel.createChatThread() },
+                        onRenameThread = { id, title -> viewModel.renameChatThread(id, title) },
+                        onDeleteThread = { viewModel.deleteChatThread(it) },
                         onExecuteWidgetAction = { actionJson -> viewModel.executeWidgetAction(actionJson) },
                         onConfirmAllActions = { ids -> viewModel.confirmAllPendingActions(ids) },
                         onCancelAllActions = { ids -> viewModel.cancelAllPendingActions(ids) },
