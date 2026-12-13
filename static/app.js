@@ -1269,6 +1269,13 @@
               <button class="rm-btn-pill" id="btn-copy-token">Copy</button>
             </div>
           </div>
+
+          <div class="rm-card">
+            <div class="rm-card-header" style="margin-bottom:6px;">
+              <div class="rm-card-title">Backup</div>
+              <button class="rm-btn-pill" id="btn-export-json">Export backup (JSON)</button>
+            </div>
+          </div>
         </div>
 
         <div class="rm-stack">
@@ -1738,6 +1745,9 @@
     });
 
     // Settings
+    document.getElementById("btn-export-json")?.addEventListener("click", () => {
+      window.location.href = "/api/data/export";
+    });
     document.getElementById("btn-copy-token")?.addEventListener("click", () => {
       navigator.clipboard?.writeText(document.getElementById("cdc-token-display").value);
       toast("Token copied!");
@@ -1778,7 +1788,6 @@
     el.addEventListener("click", () => { state.view = el.dataset.nav; render(); });
   });
   document.getElementById("btn-sync-top").addEventListener("click", triggerPlaidSync);
-  document.getElementById("btn-export-json").addEventListener("click", () => { window.location.href = "/api/data/export"; });
 
   loadBootstrap();
 })();
