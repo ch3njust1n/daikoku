@@ -14,9 +14,10 @@ import java.net.URL
 object GeminiClient {
 
     val defaultModels = listOf(
-        "gemini-4-hydrogen" to "Gemini 4 Hydrogen (Fast Everyday)",
-        "gemini-4-neon" to "Gemini 4 Neon (Frontier)",
-        "gemini-4-carbon" to "Gemini 4 Carbon (Deep Reasoning)",
+        "gemini-3-flash-preview" to "Gemini 3 Flash (Fast Default)",
+        "gemini-3.5-flash-lite" to "Gemini 3.5 Flash-Lite",
+        "gemini-4-hydrogen" to "Gemini 4 Hydrogen",
+        "gemini-4-neon" to "Gemini 4 Neon",
     )
 
     fun thinkingLevelsForModel(modelId: String): List<Pair<String, String>> {
@@ -234,11 +235,7 @@ object GeminiClient {
                     "]}</UI_WIDGET>"
 
             else -> {
-                val topRec = an.recommendations.firstOrNull()
-                val widget = if (topRec != null) {
-                    "<UI_WIDGET>{\"type\":\"action_card\",\"title\":\"Trim ${topRec.category}\",\"subtitle\":\"Cut $${topRec.suggestedMonthlyCut.toInt()}/mo → ${topRec.debtMonthsSaved} mos sooner\",\"button_label\":\"Set cap to $${kotlin.math.max(0.0, topRec.currentProjected - topRec.suggestedMonthlyCut).toInt()}/mo\",\"action\":{\"action\":\"set_budget_cap\",\"category\":\"${topRec.category}\",\"monthly_limit\":${kotlin.math.max(0.0, topRec.currentProjected - topRec.suggestedMonthlyCut).toInt()}}}</UI_WIDGET>"
-                } else ""
-                "Safe today: $${"%.0f".format(an.dailySafeToSpend)}/day (goals reserve $${an.monthlyGoalConstraint.toInt()}/mo).$suffix$widget"
+                "I couldn't get a response from Gemini right now.${suffix.ifBlank { " Please check your connection and try again." }}"
             }
         }
     }
@@ -277,16 +274,27 @@ object GeminiClient {
         }
         contents.put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", userMessage))))
 
-        val (reply, err) = callGenerateContent(
-            apiKey = settings.geminiApiKey,
-            model = settings.geminiModel,
-            thinkingLevel = settings.geminiThinkingLevel,
-            systemInstruction = sysPrompt,
-            contents = contents,
-            temperature = 0.45,
-        )
-        return if (reply != null) reply to "${settings.geminiModel} (${settings.geminiThinkingLevel})"
-        else localFallbackChat(userMessage, snap, err) to "local-fallback"
+        val candidateModels = listOf(
+            settings.geminiModel.trim().ifBlank { "gemini-3-flash-preview" },
+            "gemini-3-flash-preview",
+            "gemini-3.5-flash-lite",
+            "gemini-flash-lite-latest",
+        ).distinct()
+        var lastErr = ""
+        for (cand in candidateModels) {
+            val effLvl = if (settings.geminiThinkingLevel.equals("AUTO", true)) "LOW" else settings.geminiThinkingLevel
+            val (reply, err) = callGenerateContent(
+                apiKey = settings.geminiApiKey,
+                model = cand,
+                thinkingLevel = effLvl,
+                systemInstruction = sysPrompt,
+                contents = contents,
+                temperature = 0.45,
+            )
+            if (reply != null) return reply to cand
+            lastErr = err
+        }
+        return localFallbackChat(userMessage, snap, lastErr) to "local-fallback"
     }
 
     fun generateDailySummary(snap: DashboardSnapshot, settings: AppSettings): Pair<String, String> {

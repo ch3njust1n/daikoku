@@ -312,6 +312,13 @@ def detect_tailscale_ip() -> str:
                     return out.splitlines()[0].strip()
             except Exception:
                 continue
+        # Fallback: inspect ifconfig for CGNAT 100.64.0.0/10 Tailscale interface
+        out = subprocess.check_output(["/sbin/ifconfig"], text=True, timeout=1.5, stderr=subprocess.DEVNULL)
+        for m in re.finditer(r"\binet\s+(100\.\d{1,3}\.\d{1,3}\.\d{1,3})\b", out):
+            cand = m.group(1)
+            addr = _parse_client_ip(cand)
+            if isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_V4:
+                return cand
     except Exception:
         pass
     return ""

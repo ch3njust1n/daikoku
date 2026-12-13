@@ -955,8 +955,9 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                 val settings = db.getSettings()
                 val baseUrl = settings.cdcServerUrl.trim().trimEnd('/')
 
-                // 1. Prefer routing through Mac Server's full tool-calling Gemini Agent (SQL + Python + Forecast + Files + Sync!)
+                // 1. Route through Mac Server's full tool-calling Gemini Agent (SQL + Python + Forecast + Files + Sync!)
                 var handledByServer = false
+                var serverErrorMsg = ""
                 if (baseUrl.isNotBlank()) {
                     try {
                         val reqObj = JSONObject()
@@ -1021,13 +1022,22 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                                 }
                                 handledByServer = true
                             }
+                        } else {
+                            serverErrorMsg = "Server returned HTTP ${res.code}"
                         }
-                    } catch (_: Exception) {
-                        // Fall back to on-device Gemini client below
+                    } catch (e: Exception) {
+                        serverErrorMsg = e.message ?: e.javaClass.simpleName
                     }
                 }
 
-                if (!handledByServer) {
+                if (!handledByServer && baseUrl.isNotBlank()) {
+                    // NEVER fabricate unrelated offline boilerplate ("Safe today: $0/day") when server is temporarily unreachable!
+                    CdcSyncService.reconnectNow(getApplication())
+                    val errReply = "Couldn't reach your Daikoku Mac server ($serverErrorMsg). Make sure Tailscale is connected or tap Reconnect above, then send your message again."
+                    db.addChatMessage(role = "assistant", content = errReply, model = "error")
+                    _snapshot.value = db.buildSnapshot()
+                    _message.value = "Server unreachable — reconnecting…"
+                } else if (!handledByServer) {
                     val snap = db.buildSnapshot()
                     val (rawReply, modelUsed) = GeminiClient.chat(clean, history, snap, settings)
                     val parsed = CoachActionEngine.parseModelResponse(rawReply)

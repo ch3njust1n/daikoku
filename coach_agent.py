@@ -174,6 +174,7 @@ TOOL_DECLARATIONS = [
             "'update_investment' ({id, account_name, institution_name, account_type, balance, cost_basis}), "
             "'delete_investment' ({id}), "
             "'update_profile' ({gross_annual, state, filing_status, candidate_rent, utilities_monthly, extra_debt_payment, debt_strategy} — NOTE: updating candidate_rent or utilities_monthly automatically keeps the Housing & Rent / Utilities budgets and saved Forecast plan in sync, so NEVER also call set_budget for rent or utilities!), "
+            "'update_forecast_plan' ({est_rent, est_utilities, est_food, est_other_living, est_savings, est_invest, extra_monthly, strategy, add_custom_item: {name, amount}, remove_custom_item: name} — use this for adding/removing recurring monthly expenses like CubeSmart storage or updating forecast savings/investing/living estimates!), "
             "'sync_plaid' ({})."
         ),
         "parameters": {
@@ -551,6 +552,7 @@ VALID_MODIFY_ACTIONS = {
     "update_investment",
     "delete_investment",
     "update_profile",
+    "update_forecast_plan",
     "sync_plaid",
 }
 
@@ -614,6 +616,62 @@ def _exec_modify_app_data(db: FinanceDB, action: str, payload_json: str) -> Dict
             except Exception:
                 pass
             return {"ok": True, "profile_updated": True, "profile": res, "also_synced": synced_extras}
+        if act == "update_forecast_plan":
+            raw_plan = (db.get_settings().get("payoff_plan_json") or "").strip()
+            prof = db.get_profile()
+            plan: Dict[str, Any] = {}
+            if raw_plan:
+                try:
+                    plan = json.loads(raw_plan)
+                except Exception:
+                    plan = {}
+            # Seed defaults from current profile if no saved plan existed yet
+            plan.setdefault("strategy", prof.get("debt_strategy") or "avalanche")
+            plan.setdefault("use_budget_model", True)
+            plan.setdefault("est_rent", float(prof.get("candidate_rent") or 1800.0))
+            plan.setdefault("est_utilities", float(prof.get("utilities_monthly") or 175.0))
+            plan.setdefault("est_food", 650.0)
+            plan.setdefault("est_other_living", 600.0)
+            plan.setdefault("est_savings", 400.0)
+            plan.setdefault("est_invest", 300.0)
+            plan.setdefault("custom_items", [])
+            plan.setdefault("lump_sum", 0.0)
+            plan.setdefault("years", 5)
+
+            for num_k in ("est_rent", "est_utilities", "est_food", "est_other_living", "est_savings", "est_invest", "extra_monthly", "lump_sum"):
+                if payload.get(num_k) is not None:
+                    plan[num_k] = max(0.0, float(payload[num_k]))
+            if payload.get("strategy"):
+                plan["strategy"] = str(payload["strategy"]).strip().lower()
+
+            items = [it for it in (plan.get("custom_items") or []) if isinstance(it, dict) and str(it.get("name") or "").strip()]
+            add_item = payload.get("add_custom_item")
+            if isinstance(add_item, dict) and str(add_item.get("name") or "").strip():
+                new_name = str(add_item["name"]).strip()[:40]
+                new_amt = round(max(0.0, float(add_item.get("amount") or 0.0)), 2)
+                items = [it for it in items if str(it.get("name") or "").strip().lower() != new_name.lower()]
+                items.append({"name": new_name, "amount": new_amt})
+            rem_name = str(payload.get("remove_custom_item") or "").strip().lower()
+            if rem_name:
+                items = [it for it in items if rem_name not in str(it.get("name") or "").strip().lower()]
+            plan["custom_items"] = items
+
+            prof_sync: Dict[str, Any] = {}
+            if payload.get("est_rent") is not None:
+                prof_sync["candidate_rent"] = plan["est_rent"]
+                db.upsert_budget("Housing & Rent", plan["est_rent"], "essential")
+            if payload.get("est_utilities") is not None:
+                prof_sync["utilities_monthly"] = plan["est_utilities"]
+                db.upsert_budget("Utilities", plan["est_utilities"], "essential")
+            if payload.get("extra_monthly") is not None:
+                prof_sync["extra_debt_payment"] = plan["extra_monthly"]
+            if payload.get("strategy"):
+                prof_sync["debt_strategy"] = plan["strategy"]
+            if prof_sync:
+                db.update_profile(prof_sync)
+
+            db.update_settings({"payoff_plan_json": json.dumps(plan)})
+            return {"ok": True, "payoff_plan": plan}
         if act == "add_debt":
             res = db.add_debt(payload)
             return {"ok": True, "debt": res}

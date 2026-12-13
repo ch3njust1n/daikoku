@@ -103,47 +103,58 @@ object ServerClient {
         val token = settings.cdcToken.trim()
         val cleanPath = if (pathWithQuery.startsWith("/")) pathWithQuery else "/$pathWithQuery"
         var lastError: Exception? = null
+        var anyBodySent = false
 
-        for (base in candidates) {
-            var conn: HttpURLConnection? = null
-            var bodySent = false
-            try {
-                conn = (URL("$base$cleanPath").openConnection() as HttpURLConnection).apply {
-                    requestMethod = method
-                    connectTimeout = connectTimeoutMs
-                    readTimeout = readTimeoutMs
-                    useCaches = false
-                    // Prevent reusing dead half-open sockets after Wi-Fi/5G/Tailscale VPN handoffs
-                    setRequestProperty("Connection", "close")
-                    if (token.isNotBlank()) {
-                        setRequestProperty("X-Webhook-Token", token)
+        // Up to 2 passes if connection failed BEFORE any request bytes were sent (absorbs Tailscale/Wi-Fi handoffs)
+        for (attempt in 0..1) {
+            if (attempt > 0) {
+                if (anyBodySent) break
+                lastGoodBaseUrl = null
+                runCatching { Thread.sleep(600L) }
+            }
+            val currentCandidates = if (attempt == 0) candidates else candidateBaseUrls(settings.cdcServerUrl)
+            for (base in currentCandidates) {
+                var conn: HttpURLConnection? = null
+                var bodySent = false
+                try {
+                    conn = (URL("$base$cleanPath").openConnection() as HttpURLConnection).apply {
+                        requestMethod = method
+                        connectTimeout = connectTimeoutMs
+                        readTimeout = readTimeoutMs
+                        useCaches = false
+                        // Prevent reusing dead half-open sockets after Wi-Fi/5G/Tailscale VPN handoffs
+                        setRequestProperty("Connection", "close")
+                        if (token.isNotBlank()) {
+                            setRequestProperty("X-Webhook-Token", token)
+                        }
+                        if (jsonBody != null) {
+                            doOutput = true
+                            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                        }
                     }
                     if (jsonBody != null) {
-                        doOutput = true
-                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                        conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+                        bodySent = true
+                        anyBodySent = true
                     }
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val body = stream?.bufferedReader()?.readText().orEmpty()
+                    lastGoodBaseUrl = base
+                    return HttpResult(code = code, body = body, baseUrl = base)
+                } catch (e: Exception) {
+                    lastError = e
+                    // If a mutating request already transmitted its body and timed out waiting for the response,
+                    // do NOT re-transmit to a fallback endpoint (the server is already processing it!).
+                    if (bodySent && !retryOnReadTimeout && e is java.net.SocketTimeoutException) {
+                        throw e
+                    }
+                    if (lastGoodBaseUrl == base) {
+                        lastGoodBaseUrl = null
+                    }
+                } finally {
+                    runCatching { conn?.disconnect() }
                 }
-                if (jsonBody != null) {
-                    conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
-                    bodySent = true
-                }
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val body = stream?.bufferedReader()?.readText().orEmpty()
-                lastGoodBaseUrl = base
-                return HttpResult(code = code, body = body, baseUrl = base)
-            } catch (e: Exception) {
-                lastError = e
-                // If a mutating request already transmitted its body and timed out waiting for the response,
-                // do NOT re-transmit to a fallback endpoint (the server is already processing it!).
-                if (bodySent && !retryOnReadTimeout && e is java.net.SocketTimeoutException) {
-                    throw e
-                }
-                if (lastGoodBaseUrl == base) {
-                    lastGoodBaseUrl = null
-                }
-            } finally {
-                runCatching { conn?.disconnect() }
             }
         }
         throw lastError ?: IOException("Unable to reach Daikoku server")
