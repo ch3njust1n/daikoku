@@ -1326,20 +1326,19 @@
                   const curEqVal = (Number(p.equity_shares) || 0) * (Number(p.equity_share_price) || 0);
                   const savedEqVal = savedPlan ? (Number(savedPlan.equity_shares || 0) * Number(savedPlan.equity_share_price || 0)) : 0;
                   const eqDelta = curEqVal - savedEqVal;
-                  const deltaHtml = Math.abs(eqDelta) >= 1
-                    ? `<span style="font-size:12px;font-weight:600;color:${eqDelta > 0 ? "#34d399" : "#fb7185"};margin-left:6px;">(${eqDelta > 0 ? "+" : ""}${fmtMoney(eqDelta)})</span>`
-                    : "";
+                  const deltaColor = eqDelta > 0 ? "#34d399" : eqDelta < 0 ? "#fb7185" : "#94a3b8";
+                  const deltaText = Math.abs(eqDelta) >= 1 ? `${eqDelta > 0 ? "+" : ""}${fmtMoney(eqDelta)}` : "$0";
                   return `
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
                   <span style="font-size:12.5px;font-weight:600;color:#f8fafc;">Company Equity</span>
-                  <span class="num" id="fc-eq-total-lbl" style="font-size:13px;font-weight:700;color:#a78bfa;">${fmtMoney(curEqVal)}${deltaHtml}</span>
+                  <strong class="num" id="fc-eq-total-lbl" style="font-size:13px;color:${deltaColor};">${deltaText}</strong>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
                   <span class="rm-muted" style="font-size:12.5px;white-space:nowrap;">Total Shares</span>
                   <input class="rm-input" id="fc-eq-shares" type="number" min="0" step="1" placeholder="e.g. 10000" value="${p.equity_shares || ""}" style="padding:6px 10px;font-size:13px;"/>
                 </div>
                 <div>
-                  <div style="display:flex;justify-content:space-between;font-size:13px;"><span>Value / Share</span><strong class="num" id="fc-eq-price-lbl" style="color:#a78bfa;">$${Number(p.equity_share_price || 0).toFixed(2)}/sh • ${fmtMoney(curEqVal)}</strong></div>
+                  <div style="display:flex;justify-content:space-between;font-size:13px;"><span>Value / Share</span><strong class="num" id="fc-eq-price-lbl" style="color:#a78bfa;">$${Number(p.equity_share_price || 0).toFixed(2)}/sh = ${fmtMoney(curEqVal)}</strong></div>
                   <input type="range" class="rm-slider" id="fc-eq-price" min="0" max="250" step="0.5" value="${p.equity_share_price || 0}"/>
                 </div>`;
                 })()}
@@ -1813,14 +1812,12 @@
       const delta = curVal - savedVal;
       const totEl = document.getElementById("fc-eq-total-lbl");
       if (totEl) {
-        const deltaHtml = Math.abs(delta) >= 1
-          ? `<span style="font-size:12px;font-weight:600;color:${delta > 0 ? "#34d399" : "#fb7185"};margin-left:6px;">(${delta > 0 ? "+" : ""}${fmtMoney(delta)})</span>`
-          : "";
-        totEl.innerHTML = `${fmtMoney(curVal)}${deltaHtml}`;
+        totEl.style.color = delta > 0 ? "#34d399" : delta < 0 ? "#fb7185" : "#94a3b8";
+        totEl.textContent = Math.abs(delta) >= 1 ? `${delta > 0 ? "+" : ""}${fmtMoney(delta)}` : "$0";
       }
       const priceLbl = document.getElementById("fc-eq-price-lbl");
       if (priceLbl) {
-        priceLbl.textContent = `$${price.toFixed(2)}/sh • ${fmtMoney(curVal)}`;
+        priceLbl.textContent = `$${price.toFixed(2)}/sh = ${fmtMoney(curVal)}`;
       }
     };
     const eqSharesEl = document.getElementById("fc-eq-shares");

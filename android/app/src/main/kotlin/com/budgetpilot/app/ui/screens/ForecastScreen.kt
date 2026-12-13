@@ -1123,22 +1123,18 @@ fun ForecastSectionContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("Company Equity", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = InkPrimary)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        fmtMoney(equityValue),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFFA78BFA),
-                    )
-                    if (abs(equityDelta) >= 1.0) {
-                        Text(
-                            "(${if (equityDelta > 0) "+" else ""}${fmtMoney(equityDelta)})",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (equityDelta > 0) Color(0xFF34D399) else AlertRed,
-                        )
-                    }
+                val deltaText = if (abs(equityDelta) >= 1.0) "${if (equityDelta > 0) "+" else ""}${fmtMoney(equityDelta)}" else "$0"
+                val deltaColor = when {
+                    equityDelta > 0.5 -> Color(0xFF34D399)
+                    equityDelta < -0.5 -> AlertRed
+                    else -> InkSecondary
                 }
+                Text(
+                    deltaText,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = deltaColor,
+                )
             }
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
@@ -1155,7 +1151,7 @@ fun ForecastSectionContent(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("Value / Share", style = MaterialTheme.typography.bodySmall, color = InkSecondary)
                     Text(
-                        "$${"%.2f".format(equitySharePrice)}/sh • ${fmtMoney(equityValue)}",
+                        "$${"%.2f".format(equitySharePrice)}/sh = ${fmtMoney(equityValue)}",
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.SemiBold,
                         color = Color(0xFFA78BFA),
