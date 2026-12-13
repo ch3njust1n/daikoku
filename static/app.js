@@ -32,6 +32,7 @@
     busy: false,
     expandedToolKey: null,
     replyingTo: null,
+    pendingAttachments: [],
   };
 
   const SLICE_PALETTE = [
@@ -94,9 +95,77 @@
       .replace(/^\*\(Local Analytics Mode[^)]*\)\*\s*/gm, "")
       .replace(/_\(Agent note:[^)]*\)_/g, "")
       .trim();
-    return esc(cleaned)
+    if (!cleaned) return "";
+
+    const fmtInline = (s) => esc(s)
+      .replace(/`([^`]+)`/g, '<code class="rm-md-code">$1</code>')
       .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-      .replace(/\n/g, "<br/>");
+      .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+
+    const lines = cleaned.split("\n");
+    const out = [];
+    let inUl = false;
+    const closeUl = () => { if (inUl) { out.push("</ul>"); inUl = false; } };
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        closeUl();
+        out.push('<div style="height:6px;"></div>');
+        continue;
+      }
+      const mHead = trimmed.match(/^#{1,4}\s+(.+)$/);
+      if (mHead) {
+        closeUl();
+        out.push(`<div class="rm-md-h">${fmtInline(mHead[1])}</div>`);
+        continue;
+      }
+      if (/^---+$/.test(trimmed)) {
+        closeUl();
+        out.push('<hr style="border:none;border-top:1px solid rgba(255,255,255,0.1);margin:8px 0;"/>');
+        continue;
+      }
+      const mLi = trimmed.match(/^(?:[-*•])\s+(.+)$/);
+      if (mLi) {
+        if (!inUl) { out.push('<ul class="rm-md-ul">'); inUl = true; }
+        out.push(`<li>${fmtInline(mLi[1])}</li>`);
+        continue;
+      }
+      closeUl();
+      out.push(`<div>${fmtInline(trimmed)}</div>`);
+    }
+    closeUl();
+    return out.join("");
+  }
+
+  function extractClientFallbackViz(rawText) {
+    let text = String(rawText || "");
+    const extraViz = [];
+    const wrapDoc = (frag) => {
+      if (/<html|<!doctype/i.test(frag)) return frag;
+      return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>*{box-sizing:border-box}html,body{margin:0;padding:0;background:#111317;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;overflow-x:hidden}svg{max-width:100%;height:auto;display:block}</style></head><body>${frag}</body></html>`;
+    };
+    text = text.replace(/```(?:html|svg)\s*\n([\s\S]*?)```/gi, (m, code) => {
+      if (/<(?:svg|div|canvas|table)/i.test(code)) {
+        extraViz.push({ title: "Interactive Chart", html: wrapDoc(code), height: 380 });
+        return "";
+      }
+      return m;
+    });
+    const divIdx = text.search(/<div\b[^>]*style\s*=/i);
+    if (divIdx >= 0 && /<(?:svg|canvas)/i.test(text.slice(divIdx))) {
+      const frag = text.slice(divIdx);
+      extraViz.push({ title: "Interactive Chart", html: wrapDoc(frag), height: 390 });
+      text = text.slice(0, divIdx).trim();
+    }
+    return { text, extraViz };
+  }
+
+  function fmtBytes(n) {
+    const b = Number(n) || 0;
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+    return `${b} B`;
   }
 
   function formatChatTime(raw) {
@@ -240,7 +309,7 @@
             if (typeof chat.agent_typing === "boolean") state.remoteAgentTyping = chat.agent_typing;
             rerenderAgentPreservingInput();
           } catch (_) {}
-        } else if (["transactions", "debts", "budgets", "investments"].includes(ev.table_name)) {
+        } else if (["transactions", "debts", "budgets", "investments", "weekly_reports"].includes(ev.table_name)) {
           try {
             state.snap = await api("/api/dashboard");
             if (state.view !== "agent") render();
@@ -512,6 +581,112 @@
     `;
   }
 
+  function renderWeeklyReportCard(snap) {
+    const reports = snap.weekly_reports || [];
+    const wr = reports[0];
+    if (!wr) {
+      return `
+        <div class="rm-card">
+          <div class="rm-card-header">
+            <div>
+              <div class="rm-card-title">Weekly Spending &amp; Habit Report</div>
+              <div class="rm-muted">Detects abnormal habits &amp; debt-forecast drift each week</div>
+            </div>
+            <button class="rm-btn-pill rm-btn-primary" id="btn-refresh-weekly">Generate Report</button>
+          </div>
+          <p class="rm-muted">Click Generate Report to analyze your last 7 days vs. your 4-week rolling baseline.</p>
+        </div>`;
+    }
+
+    const st = wr.status || "on_track";
+    const badgeCls = st === "off_track" ? "rm-badge-red" : st === "watch" ? "rm-badge-amber" : "rm-badge-green";
+    const badgeTxt = st === "off_track" ? "Off Forecast Pace" : st === "watch" ? "Habit Watch" : "On Track";
+    const delay = Number(wr.debt_free_delay_months || 0);
+    const extraInt = Number(wr.extra_interest_cost || 0);
+    const drift = Number(wr.monthly_drift_dollars || 0);
+    const anomalies = wr.anomalies || [];
+    const cats = (wr.categories || []).slice(0, 6);
+    const maxCat = Math.max(1, ...cats.map((c) => Number(c.this_week || 0)));
+
+    const anomalyRows = anomalies.length
+      ? anomalies.map((a) => {
+          const sev = a.severity || "watch";
+          const sevBadge = sev === "high" ? "rm-badge-red" : sev === "medium" ? "rm-badge-amber" : "rm-badge-blue";
+          return `
+            <div class="rm-anomaly-row ${esc(sev)}">
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span class="rm-badge ${sevBadge}" style="font-size:10px;">${esc(sev.toUpperCase())}</span>
+                  <strong style="font-size:13.5px;color:#f8fafc;">${esc(a.title)}</strong>
+                </div>
+                <div class="rm-muted" style="font-size:12.5px;margin-top:4px;">${esc(a.detail)}</div>
+              </div>
+              ${Number(a.monthly_impact || 0) >= 20 ? `<div class="num" style="font-size:12px;font-weight:700;color:#fb7185;white-space:nowrap;">+${fmtMoney(a.monthly_impact)}/mo</div>` : ""}
+            </div>`;
+        }).join("")
+      : `<div style="padding:10px 12px;background:#1c2029;border:1px solid rgba(52,211,153,0.3);border-radius:10px;color:#34d399;font-size:13px;">✓ No abnormal spending surges or emerging unhealthy habits detected this week.</div>`;
+
+    const catBars = cats.map((c) => {
+      const pct = Math.min(100, Math.round((Number(c.this_week || 0) / maxCat) * 100));
+      const col = c.status === "abnormal" ? "#fb7185" : c.status === "elevated" ? "#fbbf24" : "#6b8aff";
+      return `
+        <div style="margin-bottom:8px;">
+          <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px;">
+            <span style="color:#e2e8f0;font-weight:500;">${esc(c.category)} <span class="rm-muted" style="font-size:11.5px;">(${c.tx_count}x • avg ${fmtMoney(c.baseline_weekly_avg)}/wk)</span></span>
+            <strong class="num" style="color:${col};">${fmtMoney(c.this_week, 2)}</strong>
+          </div>
+          <div class="rm-bar-track"><div class="rm-bar-fill" style="width:${pct}%;background:${col};"></div></div>
+        </div>`;
+    }).join("");
+
+    return `
+      <div class="rm-card">
+        <div class="rm-card-header">
+          <div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <div class="rm-card-title">Weekly Spending &amp; Habit Report</div>
+              <span class="rm-badge ${badgeCls}">${badgeTxt}</span>
+            </div>
+            <div class="rm-muted" style="font-size:12px;margin-top:2px;">${esc(wr.week_start)} to ${esc(wr.week_end)} • Auto-updates weekly every Sunday</div>
+          </div>
+          <button class="rm-btn-pill" id="btn-refresh-weekly" style="padding:6px 12px;font-size:12px;">↻ Refresh</button>
+        </div>
+
+        <div class="rm-weekly-grid">
+          <div class="rm-weekly-kpi">
+            <div class="rm-muted" style="font-size:11.5px;">Spent This Week</div>
+            <div class="num" style="font-size:21px;font-weight:700;color:#f8fafc;margin-top:3px;">${fmtMoney(wr.total_spent, 2)}</div>
+            <div class="rm-muted" style="font-size:11.5px;margin-top:2px;">4-wk avg: ${fmtMoney(wr.baseline_weekly_avg, 0)}/wk</div>
+          </div>
+          <div class="rm-weekly-kpi">
+            <div class="rm-muted" style="font-size:11.5px;">Projected Monthly Drift</div>
+            <div class="num" style="font-size:21px;font-weight:700;color:${drift > 50 ? "#fb7185" : "#34d399"};margin-top:3px;">${drift > 0 ? `+${fmtMoney(drift, 0)}/mo` : "$0/mo"}</div>
+            <div class="rm-muted" style="font-size:11.5px;margin-top:2px;">If this week's pace continues</div>
+          </div>
+          <div class="rm-weekly-kpi">
+            <div class="rm-muted" style="font-size:11.5px;">Debt Forecast Impact</div>
+            <div class="num" style="font-size:21px;font-weight:700;color:${delay > 0 ? "#fbbf24" : "#34d399"};margin-top:3px;">${delay > 0 ? `+${delay} mo delay` : "On Schedule"}</div>
+            <div class="rm-muted" style="font-size:11.5px;margin-top:2px;">${extraInt > 0 ? `+${fmtMoney(extraInt, 0)} extra interest` : "0 extra interest cost"}</div>
+          </div>
+        </div>
+
+        <div class="rm-grid-2" style="gap:16px;margin-bottom:14px;">
+          <div>
+            <div style="font-size:12px;font-weight:700;letter-spacing:0.04em;color:#94a3b8;text-transform:uppercase;margin-bottom:8px;">Habit &amp; Deviation Alerts (${anomalies.length})</div>
+            ${anomalyRows}
+          </div>
+          <div>
+            <div style="font-size:12px;font-weight:700;letter-spacing:0.04em;color:#94a3b8;text-transform:uppercase;margin-bottom:8px;">Where Money Went (7 Days)</div>
+            <div style="background:#1c2029;border:1px solid #282d3a;border-radius:12px;padding:12px 14px;">${catBars || `<p class="rm-muted">No spending logged in the last 7 days.</p>`}</div>
+          </div>
+        </div>
+
+        <div style="background:#1c2029;border:1px solid #282d3a;border-radius:12px;padding:13px 15px;font-size:13.5px;line-height:1.55;color:#cbd5e1;">
+          ${renderChatMarkdown(wr.summary_text || "")}
+        </div>
+      </div>`;
+  }
+
   function renderSpend(snap) {
     const an = snap.analytics || {};
     const cats = an.category_forecasts || [];
@@ -561,6 +736,8 @@
 
     return `
       <div class="rm-stack">
+        ${renderWeeklyReportCard(snap)}
+
         <div class="rm-grid-2">
           <div class="rm-card">
             <div class="rm-card-header">
@@ -927,13 +1104,28 @@
     })() : "";
 
     const bubbles = (state.chatMessages || []).map((m, idx) => {
-      let artifacts = { tool_steps: [], visualizations: [], pending_actions: [] };
+      let artifacts = { tool_steps: [], visualizations: [], pending_actions: [], attachments: [] };
       try { if (m.artifacts_json) artifacts = JSON.parse(m.artifacts_json); } catch (_) {}
       const steps = artifacts.tool_steps || [];
-      const vizs = artifacts.visualizations || [];
       const staged = artifacts.pending_actions || [];
-      const { quote, body } = splitReplyQuote(m.content);
+      const atts = artifacts.attachments || [];
+      const { quote, body: rawBody } = splitReplyQuote(m.content);
+      const { text: body, extraViz } = m.role === "assistant" ? extractClientFallbackViz(rawBody) : { text: rawBody, extraViz: [] };
+      const vizs = [...(artifacts.visualizations || []), ...extraViz];
       const ts = formatChatTime(m.created_at);
+
+      const attHtml = atts.length ? `
+        <div class="rm-msg-attachments">
+          ${atts.map((a) => {
+            const isImg = String(a.mime_type || "").startsWith("image/");
+            const href = a.url || a.previewUrl || "#";
+            if (isImg && href !== "#") {
+              return `<a href="${esc(href)}" target="_blank" rel="noopener"><img class="rm-msg-att-img" src="${esc(href)}" alt="${esc(a.name)}"/></a>`;
+            }
+            const icon = String(a.mime_type || "").includes("pdf") ? "📄" : "📎";
+            return `<a class="rm-msg-att-pill" href="${esc(href)}" target="_blank" rel="noopener">${icon} <span>${esc(a.name)}</span> <span style="opacity:0.7;">${fmtBytes(a.size)}</span></a>`;
+          }).join("")}
+        </div>` : "";
 
       const quoteBlock = quote
         ? `<div style="background:rgba(0,0,0,0.22);border-left:3px solid rgba(255,255,255,0.45);padding:4px 8px;border-radius:7px;margin-bottom:6px;font-size:11.5px;opacity:0.9;">↩ ${esc(quote)}</div>`
@@ -958,13 +1150,13 @@
             <span>${esc(v.title || "Visualization")}</span>
             <span class="rm-badge rm-badge-blue">Live Artifact</span>
           </div>
-          <iframe class="rm-viz-iframe" sandbox="allow-scripts" style="height:${Math.max(220, Math.min(680, Number(v.height) || 380))}px;" srcdoc="${esc(v.html)}"></iframe>
+          <iframe class="rm-viz-iframe" sandbox="allow-scripts" style="height:${Math.max(240, Math.min(680, Number(v.height) || 380))}px;" srcdoc="${esc(v.html)}"></iframe>
         </div>
       `).join("");
       const resolvedHtml = staged.map(renderResolvedPill).join("");
 
       if (m.role === "user") {
-        return `<div class="rm-chat-bubble user">${quoteBlock}${renderChatMarkdown(body)}${metaRow}</div>`;
+        return `<div class="rm-chat-bubble user">${quoteBlock}${attHtml}${renderChatMarkdown(body)}${metaRow}</div>`;
       }
       return `<div style="align-self:flex-start;max-width:${vizs.length ? "96%" : "78%"};width:${vizs.length ? "100%" : "auto"};">${chipsHtml}<div class="rm-chat-bubble assistant" style="max-width:100%;">${quoteBlock}${renderChatMarkdown(body)}${metaRow}</div>${resolvedHtml}${vizHtml}</div>`;
     }).join("");
@@ -988,26 +1180,40 @@
       </div>
     ` : "";
 
+    const attachStrip = (state.pendingAttachments || []).length ? `
+      <div class="rm-attach-strip">
+        ${state.pendingAttachments.map((a, idx) => `
+          <div class="rm-attach-chip">
+            ${a.previewUrl ? `<img src="${esc(a.previewUrl)}" alt=""/>` : `<span>${String(a.mime_type || "").includes("pdf") ? "📄" : "📎"}</span>`}
+            <span class="rm-attach-chip-name" title="${esc(a.name)}">${esc(a.name)}</span>
+            <span class="rm-muted" style="font-size:11px;">${fmtBytes(a.size)}</span>
+            <button type="button" class="rm-icon-btn btn-remove-att" data-att-idx="${idx}" style="width:20px;height:20px;font-size:11px;" title="Remove">✕</button>
+          </div>`).join("")}
+      </div>` : "";
+
     return `
-      <div class="rm-card" style="display:flex;flex-direction:column;">
+      <div class="rm-card" id="agent-chat-card" style="display:flex;flex-direction:column;">
         <div class="rm-card-header">
           <div>
             <div class="rm-card-title">AI Financial Agent</div>
-            <div class="rm-muted">SQL, Python, Forecasts &amp; Custom Visualizations • Synced with mobile</div>
+            <div class="rm-muted">SQL, Python, Forecasts, Files (PDF/Images/Text) &amp; Live Charts • Synced with mobile</div>
           </div>
           <button class="rm-btn-pill" id="btn-clear-chat">Clear</button>
         </div>
 
         <div class="rm-chat-list" id="chat-list">
-          ${bubbles || `<div class="rm-muted">Ask anything — query your spending via SQL, run Python simulations, optimize debt payoff, visualize cash flow, or ask me to add/edit/remove data (I'll always confirm first).</div>`}
+          ${bubbles || `<div class="rm-muted">Ask anything — drop or attach PDFs, receipts, screenshots, CSVs, or text files, run Python simulations, visualize cash flow, or ask me to modify data (I'll always confirm first).</div>`}
           ${groupedPendingCard}
           <div id="agent-typing-slot">${(state.busy || state.remoteAgentTyping) ? `<div class="rm-chat-bubble assistant"><div class="rm-typing-dots"><span></span><span></span><span></span></div></div>` : ""}</div>
         </div>
 
         ${audioBar}
         ${replyBanner}
-        <form id="chat-form" style="display:flex;gap:10px;align-items:flex-end;">
-          <textarea class="rm-input rm-chat-textarea" id="chat-input" rows="1" placeholder="Ask anything… (Shift+Enter for newline)"></textarea>
+        ${attachStrip}
+        <form id="chat-form" style="display:flex;gap:8px;align-items:flex-end;">
+          <input type="file" id="chat-file-input" multiple accept="image/*,application/pdf,.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.py,.js,.ts,.sql,.html,.css,.rtf,text/*" style="display:none;"/>
+          <button type="button" class="rm-btn-pill" id="btn-attach-file" title="Attach image, PDF, CSV, or text file" style="height:40px;padding:0 12px;">📎</button>
+          <textarea class="rm-input rm-chat-textarea" id="chat-input" rows="1" placeholder="Ask anything or drop/paste files… (Shift+Enter for newline)"></textarea>
           <button class="rm-btn-pill rm-btn-primary" id="btn-chat-send" type="submit" style="height:40px;">${(state.busy || state.remoteAgentTyping) ? "…" : "Send"}</button>
         </form>
       </div>
@@ -1064,10 +1270,10 @@
                 <input class="rm-input" id="set-gemini-key" type="password" placeholder="${s.gemini_api_key_set ? "Saved (enter to replace)" : "AIza…"}"/>
               </div>
               <div class="rm-field">
-                <label>Model (Gemini 4)</label>
+                <label>Model</label>
                 <select class="rm-select" id="set-gemini-model">
-                  ${["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"].map((m) =>
-                    `<option value="${m}" ${s.gemini_model === m ? "selected" : ""}>${m}</option>`
+                  ${["gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"].map((m) =>
+                    `<option value="${m}" ${s.gemini_model === m ? "selected" : ""}>${m === "gemini-3-flash-preview" ? `${m} (Fast Default)` : m}</option>`
                   ).join("")}
                 </select>
               </div>
@@ -1254,7 +1460,80 @@
       loadForecast();
     });
 
+    // Weekly Spending Report refresh
+    document.getElementById("btn-refresh-weekly")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "Analyzing…";
+      try {
+        const res = await api("/api/reports/weekly/generate", { method: "POST", body: "{}" });
+        if (res.snapshot) state.snap = res.snapshot;
+        toast("Weekly spending & habit report updated!");
+        render();
+      } catch (err) {
+        toast(err.message);
+        btn.disabled = false;
+        btn.textContent = "↻ Refresh";
+      }
+    });
+
     // Agent Chat
+    const addFilesToChat = async (fileList) => {
+      const files = Array.from(fileList || []);
+      if (!files.length) return;
+      for (const f of files) {
+        if (state.pendingAttachments.length >= 6) {
+          toast("Max 6 files per message");
+          break;
+        }
+        if (f.size > 12 * 1024 * 1024) {
+          toast(`${f.name} exceeds 12 MB limit`);
+          continue;
+        }
+        const dataUrl = await new Promise((resolve, reject) => {
+          const r = new FileReader();
+          r.onload = () => resolve(String(r.result || ""));
+          r.onerror = () => reject(new Error("Read failed"));
+          r.readAsDataURL(f);
+        }).catch(() => "");
+        if (!dataUrl) continue;
+        const comma = dataUrl.indexOf(",");
+        const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+        const mime = f.type || (f.name.toLowerCase().endsWith(".pdf") ? "application/pdf" : "application/octet-stream");
+        state.pendingAttachments.push({
+          name: f.name,
+          mime_type: mime,
+          size: f.size,
+          data_base64: b64,
+          previewUrl: mime.startsWith("image/") ? dataUrl : "",
+        });
+      }
+      rerenderAgentPreservingInput();
+    };
+
+    const fileInput = document.getElementById("chat-file-input");
+    document.getElementById("btn-attach-file")?.addEventListener("click", () => fileInput?.click());
+    fileInput?.addEventListener("change", async (e) => {
+      await addFilesToChat(e.target.files);
+      e.target.value = "";
+    });
+    document.querySelectorAll(".btn-remove-att").forEach((b) => b.addEventListener("click", () => {
+      const idx = Number(b.dataset.attIdx);
+      state.pendingAttachments = state.pendingAttachments.filter((_, i) => i !== idx);
+      rerenderAgentPreservingInput();
+    }));
+
+    const chatCard = document.getElementById("agent-chat-card");
+    if (chatCard) {
+      chatCard.addEventListener("dragover", (e) => { e.preventDefault(); chatCard.classList.add("rm-drop-active"); });
+      chatCard.addEventListener("dragleave", () => chatCard.classList.remove("rm-drop-active"));
+      chatCard.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        chatCard.classList.remove("rm-drop-active");
+        if (e.dataTransfer?.files?.length) await addFilesToChat(e.dataTransfer.files);
+      });
+    }
+
     const chatForm = document.getElementById("chat-form");
     if (chatForm) {
       const list = document.getElementById("chat-list");
@@ -1264,6 +1543,14 @@
         chatInp.addEventListener("input", () => {
           chatInp.style.height = "auto";
           chatInp.style.height = Math.min(140, chatInp.scrollHeight) + "px";
+        });
+        chatInp.addEventListener("paste", async (e) => {
+          const items = Array.from(e.clipboardData?.items || []);
+          const files = items.filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter(Boolean);
+          if (files.length) {
+            e.preventDefault();
+            await addFilesToChat(files);
+          }
         });
         chatInp.addEventListener("keydown", (e) => {
           if (e.key === "Enter" && !e.shiftKey) {
@@ -1276,21 +1563,35 @@
         e.preventDefault();
         const inp = document.getElementById("chat-input");
         const clean = inp.value.trim();
-        if (!clean || state.busy) return;
-        let finalMsg = clean;
+        const attsToSend = [...(state.pendingAttachments || [])];
+        if ((!clean && !attsToSend.length) || state.busy) return;
+        let finalMsg = clean || `Please analyze the attached file(s): ${attsToSend.map((a) => a.name).join(", ")}`;
         if (state.replyingTo) {
           const who = state.replyingTo.role === "user" ? "You" : "Agent";
           const snippet = splitReplyQuote(state.replyingTo.content).body.replace(/\s+/g, " ").slice(0, 110);
-          finalMsg = `> ${who}: ${snippet}\n\n${clean}`;
+          finalMsg = `> ${who}: ${snippet}\n\n${finalMsg}`;
           state.replyingTo = null;
         }
         state.busy = true;
-        state.chatMessages.push({ role: "user", content: finalMsg, created_at: new Date().toISOString() });
+        state.pendingAttachments = [];
+        state.chatMessages.push({
+          role: "user",
+          content: finalMsg,
+          created_at: new Date().toISOString(),
+          artifacts_json: attsToSend.length ? JSON.stringify({ attachments: attsToSend.map((a) => ({ name: a.name, mime_type: a.mime_type, size: a.size, previewUrl: a.previewUrl })) }) : "",
+        });
         inp.value = "";
         render();
         const clientMsgId = (crypto && crypto.randomUUID) ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         try {
-          const res = await api("/api/chat", { method: "POST", body: JSON.stringify({ message: finalMsg, client_msg_id: clientMsgId }) });
+          const res = await api("/api/chat", {
+            method: "POST",
+            body: JSON.stringify({
+              message: finalMsg,
+              client_msg_id: clientMsgId,
+              attachments: attsToSend.map((a) => ({ name: a.name, mime_type: a.mime_type, data_base64: a.data_base64 })),
+            }),
+          });
           state.chatMessages = res.messages || state.chatMessages;
           if (res.pending_actions) state.pendingActions = res.pending_actions;
           if (res.snapshot) state.snap = res.snapshot;

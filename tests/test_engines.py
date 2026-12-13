@@ -455,6 +455,79 @@ class TestHTTPAPI(unittest.TestCase):
         self.assertEqual(ordered[0], "gemini-3-flash-preview")
         coach_agent._clear_model_cooldown("gemini-4-hydrogen")
 
+    def test_weekly_report_html_extraction_and_multimodal_attachments(self):
+        import base64
+        import coach_agent
+
+        # 1. Weekly Spending & Habit Deviation Report endpoint
+        code_w, raw_w = self._req("POST", "/api/reports/weekly/generate", {})
+        self.assertEqual(code_w, 200)
+        w_res = json.loads(raw_w)
+        self.assertTrue(w_res["ok"])
+        self.assertIn("week_start", w_res["report"])
+        self.assertIn("debt_free_delay_months", w_res["report"])
+
+        code_wg, raw_wg = self._req("GET", "/api/reports/weekly")
+        self.assertEqual(code_wg, 200)
+        self.assertEqual(len(json.loads(raw_wg)["reports"]), 1)
+
+        # 2. Inline raw HTML/SVG safety-net extractor
+        raw_prose = (
+            "### Chart\nHere is your chart:\n\n"
+            '<div style="background:#111317;padding:16px;"><h3>Debt vs Savings</h3>'
+            '<svg viewBox="0 0 200 100"><polyline points="0,80 100,40 200,10"/></svg></div>\n\nDone!'
+        )
+        vizs = []
+        cleaned = coach_agent._extract_inline_html_visualizations(raw_prose, vizs)
+        self.assertEqual(len(vizs), 1)
+        self.assertEqual(vizs[0]["title"], "Debt vs Savings")
+        self.assertNotIn("<svg", cleaned)
+        self.assertIn("Done!", cleaned)
+
+        # 3. Multimodal chat attachments (text CSV + PDF + PNG)
+        csv_b64 = base64.b64encode(b"date,merchant,amount\n2026-12-12,Coffee,5.50\n").decode("ascii")
+        pdf_b64 = base64.b64encode(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n").decode("ascii")
+        png_b64 = base64.b64encode(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+        ).decode("ascii")
+
+        parts = coach_agent._build_attachment_parts(
+            [
+                {"name": "spend.csv", "mime_type": "text/csv", "data_base64": csv_b64},
+                {"name": "invoice.pdf", "mime_type": "application/pdf", "data_base64": pdf_b64},
+                {"name": "receipt.png", "mime_type": "image/png", "data_base64": png_b64},
+            ]
+        )
+        inline_mimes = [p["inlineData"]["mimeType"] for p in parts if "inlineData" in p]
+        self.assertIn("application/pdf", inline_mimes)
+        self.assertIn("image/png", inline_mimes)
+        self.assertTrue(any("Coffee,5.50" in p.get("text", "") for p in parts))
+
+        code_c, raw_c = self._req(
+            "POST",
+            "/api/chat",
+            {
+                "message": "Summarize this receipt",
+                "client_msg_id": "att-test-1",
+                "attachments": [{"name": "spend.csv", "mime_type": "text/csv", "data_base64": csv_b64}],
+            },
+        )
+        self.assertEqual(code_c, 200)
+        msgs = json.loads(raw_c)["messages"]
+        user_msg = next(m for m in reversed(msgs) if m["role"] == "user")
+        art = json.loads(user_msg["artifacts_json"])
+        self.assertEqual(len(art["attachments"]), 1)
+        att_url = art["attachments"][0]["url"]
+
+        # Attachment served back cleanly (and cleaned up after test)
+        code_a, raw_a = self._req("GET", att_url)
+        self.assertEqual(code_a, 200)
+        self.assertIn("Coffee,5.50", raw_a)
+        att_id = art["attachments"][0]["id"]
+        att_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "attachments", att_id)
+        if os.path.exists(att_path):
+            os.unlink(att_path)
+
 
 if __name__ == "__main__":
     unittest.main()

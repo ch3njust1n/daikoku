@@ -20,7 +20,7 @@ class BudgetPilotDbHelper(context: Context) :
 
     companion object {
         private const val DB_NAME = "budgetpilot.db"
-        private const val DB_VERSION = 8
+        private const val DB_VERSION = 9
         private val TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
 
         @Volatile
@@ -136,7 +136,8 @@ class BudgetPilotDbHelper(context: Context) :
                 model TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 widget_json TEXT NOT NULL DEFAULT '',
-                actions_applied TEXT NOT NULL DEFAULT ''
+                actions_applied TEXT NOT NULL DEFAULT '',
+                artifacts_json TEXT NOT NULL DEFAULT ''
             );
             """.trimIndent()
         )
@@ -297,6 +298,11 @@ class BudgetPilotDbHelper(context: Context) :
             db.execSQL(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES ('cdc_enabled', '1')"
             )
+        }
+        if (oldVersion < 9) {
+            runCatching {
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN artifacts_json TEXT NOT NULL DEFAULT ''")
+            }
         }
     }
 
@@ -685,6 +691,7 @@ class BudgetPilotDbHelper(context: Context) :
         ).use { c ->
             val wIdx = c.getColumnIndex("widget_json")
             val aIdx = c.getColumnIndex("actions_applied")
+            val artIdx = c.getColumnIndex("artifacts_json")
             while (c.moveToNext()) {
                 out += ChatMessage(
                     id = c.getLong(c.getColumnIndexOrThrow("id")),
@@ -694,6 +701,7 @@ class BudgetPilotDbHelper(context: Context) :
                     createdAt = c.getString(c.getColumnIndexOrThrow("created_at")),
                     widgetJson = if (wIdx >= 0) c.getString(wIdx).orEmpty() else "",
                     actionsApplied = if (aIdx >= 0) c.getString(aIdx).orEmpty() else "",
+                    artifactsJson = if (artIdx >= 0) c.getString(artIdx).orEmpty() else "",
                 )
             }
         }
@@ -706,6 +714,7 @@ class BudgetPilotDbHelper(context: Context) :
         model: String = "",
         widgetJson: String = "",
         actionsApplied: String = "",
+        artifactsJson: String = "",
     ) {
         writableDatabase.insert("chat_messages", null, ContentValues().apply {
             put("role", role)
@@ -714,6 +723,7 @@ class BudgetPilotDbHelper(context: Context) :
             put("created_at", nowTs())
             put("widget_json", widgetJson)
             put("actions_applied", actionsApplied)
+            put("artifacts_json", artifactsJson)
         })
     }
 
@@ -766,6 +776,7 @@ class BudgetPilotDbHelper(context: Context) :
                     put("created_at", m.optString("created_at", "").ifBlank { nowTs() })
                     put("widget_json", "")
                     put("actions_applied", "")
+                    put("artifacts_json", m.optString("artifacts_json", ""))
                 })
                 count++
             }

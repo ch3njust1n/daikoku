@@ -68,6 +68,45 @@ data class ChatMessage(
     val createdAt: String = "",
     val widgetJson: String = "",
     val actionsApplied: String = "",
+    val artifactsJson: String = "",
+)
+
+data class ChatAttachmentDraft(
+    val name: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val dataBase64: String,
+)
+
+data class WeeklyAnomaly(
+    val type: String,
+    val severity: String, // high | medium | watch
+    val category: String,
+    val title: String,
+    val detail: String,
+    val monthlyImpact: Double,
+)
+
+data class WeeklyCategorySpend(
+    val category: String,
+    val thisWeek: Double,
+    val baselineWeeklyAvg: Double,
+    val txCount: Int,
+    val status: String, // normal | elevated | abnormal
+)
+
+data class WeeklyReportSummary(
+    val weekStart: String,
+    val weekEnd: String,
+    val totalSpent: Double,
+    val baselineWeeklyAvg: Double,
+    val monthlyDriftDollars: Double,
+    val debtFreeDelayMonths: Int,
+    val extraInterestCost: Double,
+    val status: String, // on_track | watch | off_track
+    val summaryText: String,
+    val anomalies: List<WeeklyAnomaly> = emptyList(),
+    val categories: List<WeeklyCategorySpend> = emptyList(),
 )
 
 data class DailySummary(

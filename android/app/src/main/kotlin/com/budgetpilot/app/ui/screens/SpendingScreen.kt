@@ -38,18 +38,26 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.budgetpilot.app.data.DashboardSnapshot
+import com.budgetpilot.app.data.WeeklyReportSummary
 import com.budgetpilot.app.ui.theme.AlertRed
 import com.budgetpilot.app.ui.theme.BorderHairline
+import com.budgetpilot.app.ui.theme.BrandAccent
 import com.budgetpilot.app.ui.theme.BrandGreen
 import com.budgetpilot.app.ui.theme.InkPrimary
 import com.budgetpilot.app.ui.theme.InkSecondary
 import com.budgetpilot.app.ui.theme.SurfaceTint
 import com.budgetpilot.app.ui.theme.SurfaceWhite
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.material3.Surface
+import androidx.compose.ui.unit.sp
 import java.time.LocalDate
 
 @Composable
 fun SpendingScreen(
     snap: DashboardSnapshot,
+    weeklyReport: WeeklyReportSummary? = null,
+    weeklyReportLoading: Boolean = false,
+    onRefreshWeeklyReport: () -> Unit = {},
     onSaveBudgetCap: (String, Double, String) -> Unit,
     onUpdateTx: (Long, String, String) -> Unit,
     onDeleteTx: (Long) -> Unit,
@@ -82,6 +90,142 @@ fun SpendingScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item { Spacer(Modifier.height(4.dp)) }
+
+        // 0. Weekly Spending & Habit Deviation Report
+        item {
+            SectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Weekly Habit Report", style = MaterialTheme.typography.titleMedium, color = InkPrimary)
+                        Text(
+                            text = if (weeklyReport != null) "${weeklyReport.weekStart} to ${weeklyReport.weekEnd}" else "7-day deviation & forecast impact",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = InkSecondary,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onRefreshWeeklyReport,
+                        enabled = !weeklyReportLoading,
+                    ) {
+                        Text(if (weeklyReportLoading) "…" else "Refresh", fontSize = 12.sp)
+                    }
+                }
+
+                if (weeklyReport == null) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "Tap Refresh to analyze the last 7 days for abnormal habits and debt-forecast drift.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkSecondary,
+                    )
+                } else {
+                    val statusColor = when (weeklyReport.status) {
+                        "off_track" -> AlertRed
+                        "watch" -> Color(0xFFFBBF24)
+                        else -> BrandGreen
+                    }
+                    val statusLabel = when (weeklyReport.status) {
+                        "off_track" -> "Off Forecast Pace"
+                        "watch" -> "Habit Watch"
+                        else -> "On Track"
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SurfaceTint)
+                                .padding(10.dp),
+                        ) {
+                            Text("7d Spent", style = MaterialTheme.typography.labelSmall, color = InkSecondary)
+                            Text(fmtMoney(weeklyReport.totalSpent), fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
+                            Text("avg ${fmtMoney(weeklyReport.baselineWeeklyAvg)}", fontSize = 10.5.sp, color = InkSecondary)
+                        }
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SurfaceTint)
+                                .padding(10.dp),
+                        ) {
+                            Text("Monthly Drift", style = MaterialTheme.typography.labelSmall, color = InkSecondary)
+                            Text(
+                                if (weeklyReport.monthlyDriftDollars > 0) "+${fmtMoney(weeklyReport.monthlyDriftDollars)}" else "$0",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = if (weeklyReport.monthlyDriftDollars > 50) AlertRed else BrandGreen,
+                            )
+                            Text(statusLabel, fontSize = 10.5.sp, color = statusColor, fontWeight = FontWeight.SemiBold)
+                        }
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SurfaceTint)
+                                .padding(10.dp),
+                        ) {
+                            Text("Forecast", style = MaterialTheme.typography.labelSmall, color = InkSecondary)
+                            Text(
+                                if (weeklyReport.debtFreeDelayMonths > 0) "+${weeklyReport.debtFreeDelayMonths} mo" else "On Time",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = if (weeklyReport.debtFreeDelayMonths > 0) Color(0xFFFBBF24) else BrandGreen,
+                            )
+                            Text(
+                                if (weeklyReport.extraInterestCost > 0) "+${fmtMoney(weeklyReport.extraInterestCost)} int" else "0 extra int",
+                                fontSize = 10.5.sp,
+                                color = InkSecondary,
+                            )
+                        }
+                    }
+
+                    if (weeklyReport.anomalies.isNotEmpty()) {
+                        Spacer(Modifier.height(12.dp))
+                        Text("Habit & Deviation Alerts", style = MaterialTheme.typography.labelMedium, color = InkSecondary, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(6.dp))
+                        weeklyReport.anomalies.take(4).forEach { a ->
+                            val accent = when (a.severity) {
+                                "high" -> AlertRed
+                                "medium" -> Color(0xFFFBBF24)
+                                else -> BrandAccent
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = SurfaceTint,
+                                border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(a.title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = InkPrimary, modifier = Modifier.weight(1f))
+                                        if (a.monthlyImpact >= 20.0) {
+                                            Text("+${fmtMoney(a.monthlyImpact)}/mo", style = MaterialTheme.typography.labelSmall, color = accent, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(a.detail, style = MaterialTheme.typography.labelSmall, color = InkSecondary)
+                                }
+                            }
+                        }
+                    }
+
+                    if (weeklyReport.summaryText.isNotBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = weeklyReport.summaryText.replace("**", ""),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkPrimary.copy(alpha = 0.9f),
+                            lineHeight = 18.sp,
+                        )
+                    }
+                }
+            }
+        }
 
         // 1. Clean Spending Breakdown (Month | Quarter + Category Donut)
         item {

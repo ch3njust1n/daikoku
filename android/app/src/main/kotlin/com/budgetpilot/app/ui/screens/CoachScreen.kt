@@ -1,5 +1,14 @@
 package com.budgetpilot.app.ui.screens
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Base64
+import android.webkit.WebView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.StartOffset
@@ -9,6 +18,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,19 +33,29 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import com.budgetpilot.app.data.ChatAttachmentDraft
 import com.budgetpilot.app.ui.PendingAgentAction
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -221,6 +241,205 @@ private fun GhostTypingIndicator() {
     }
 }
 
+private data class ParsedVizArtifact(
+    val title: String,
+    val html: String,
+    val heightDp: Int,
+)
+
+private data class ParsedAttachmentMeta(
+    val name: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+)
+
+private fun wrapDarkHtmlDoc(frag: String): String {
+    val low = frag.lowercase()
+    if ("<html" in low || "<!doctype" in low) return frag
+    return """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}html,body{margin:0;padding:0;background:#111317;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;overflow-x:hidden}svg{max-width:100%;height:auto;display:block}</style></head><body>$frag</body></html>"""
+}
+
+private fun parseMessageArtifacts(
+    artifactsJson: String,
+    rawBody: String,
+    isAssistant: Boolean,
+): Triple<String, List<ParsedVizArtifact>, List<ParsedAttachmentMeta>> {
+    val vizList = mutableListOf<ParsedVizArtifact>()
+    val attList = mutableListOf<ParsedAttachmentMeta>()
+    if (artifactsJson.isNotBlank()) {
+        runCatching {
+            val obj = JSONObject(artifactsJson)
+            val vArr = obj.optJSONArray("visualizations")
+            if (vArr != null) {
+                for (i in 0 until vArr.length()) {
+                    val v = vArr.optJSONObject(i) ?: continue
+                    val html = v.optString("html", "").trim()
+                    if (html.isNotBlank()) {
+                        vizList += ParsedVizArtifact(
+                            title = v.optString("title", "Interactive Chart").ifBlank { "Interactive Chart" },
+                            html = wrapDarkHtmlDoc(html),
+                            heightDp = v.optInt("height", 340).coerceIn(220, 560),
+                        )
+                    }
+                }
+            }
+            val aArr = obj.optJSONArray("attachments")
+            if (aArr != null) {
+                for (i in 0 until aArr.length()) {
+                    val a = aArr.optJSONObject(i) ?: continue
+                    val nm = a.optString("name", "").trim()
+                    if (nm.isNotBlank()) {
+                        attList += ParsedAttachmentMeta(
+                            name = nm,
+                            mimeType = a.optString("mime_type", ""),
+                            sizeBytes = a.optLong("size", 0L),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    var cleaned = rawBody
+    if (isAssistant) {
+        // Fallback extractor if any legacy assistant message contains raw HTML/SVG inline
+        val divIdx = Regex("""<div\b[^>]*style\s*=""", RegexOption.IGNORE_CASE).find(cleaned)?.range?.first ?: -1
+        if (divIdx >= 0 && (cleaned.substring(divIdx).contains("<svg", ignoreCase = true) || cleaned.substring(divIdx).contains("<canvas", ignoreCase = true))) {
+            val frag = cleaned.substring(divIdx).trim()
+            vizList += ParsedVizArtifact("Interactive Chart", wrapDarkHtmlDoc(frag), 360)
+            cleaned = cleaned.substring(0, divIdx).trim()
+        }
+    }
+    return Triple(cleaned, vizList, attList)
+}
+
+private fun formatFileSize(bytes: Long): String {
+    return when {
+        bytes >= 1024 * 1024 -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024 -> "${bytes / 1024} KB"
+        else -> "$bytes B"
+    }
+}
+
+private fun readAttachmentFromUri(context: Context, uri: Uri): ChatAttachmentDraft? {
+    val resolver = context.contentResolver
+    var displayName = "attachment"
+    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) {
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0) displayName = c.getString(idx)?.takeIf { it.isNotBlank() } ?: displayName
+        }
+    }
+    val mime = resolver.getType(uri)?.lowercase()?.trim()
+        ?: when {
+            displayName.endsWith(".pdf", true) -> "application/pdf"
+            displayName.endsWith(".png", true) -> "image/png"
+            displayName.endsWith(".jpg", true) || displayName.endsWith(".jpeg", true) -> "image/jpeg"
+            displayName.endsWith(".csv", true) -> "text/csv"
+            displayName.endsWith(".json", true) -> "application/json"
+            displayName.endsWith(".txt", true) || displayName.endsWith(".md", true) -> "text/plain"
+            else -> "application/octet-stream"
+        }
+
+    val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+    if (rawBytes.isEmpty()) return null
+
+    // Auto-downscale large camera photos (>2.2 MB) so Tailscale/5G uploads stay fast
+    var finalBytes = rawBytes
+    var finalMime = mime
+    if (mime.startsWith("image/") && rawBytes.size > 2_200_000) {
+        runCatching {
+            val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+            if (bmp != null) {
+                val maxDim = 1600
+                val scale = minOf(1f, maxDim.toFloat() / maxOf(bmp.width, bmp.height).coerceAtLeast(1))
+                val scaled = if (scale < 0.99f) {
+                    Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true)
+                } else {
+                    bmp
+                }
+                val baos = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 84, baos)
+                finalBytes = baos.toByteArray()
+                finalMime = "image/jpeg"
+                if (scaled !== bmp) scaled.recycle()
+                bmp.recycle()
+            }
+        }
+    }
+
+    if (finalBytes.size > 11 * 1024 * 1024) return null
+    val b64 = Base64.encodeToString(finalBytes, Base64.NO_WRAP)
+    return ChatAttachmentDraft(
+        name = displayName,
+        mimeType = finalMime,
+        sizeBytes = finalBytes.size.toLong(),
+        dataBase64 = b64,
+    )
+}
+
+@Composable
+private fun HtmlVisualizationCard(
+    viz: ParsedVizArtifact,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xFF111317),
+        border = BorderStroke(1.dp, BorderHairline),
+        modifier = modifier,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SurfaceTint)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = viz.title,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = InkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "Live Chart",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = BrandAccent,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            AndroidView(
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        setBackgroundColor(android.graphics.Color.parseColor("#111317"))
+                        settings.javaScriptEnabled = true
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.domStorageEnabled = false
+                        settings.loadWithOverviewMode = true
+                        settings.useWideViewPort = true
+                        loadDataWithBaseURL(null, viz.html, "text/html", "UTF-8", null)
+                    }
+                },
+                update = { wv ->
+                    if (wv.tag != viz.html) {
+                        wv.tag = viz.html
+                        wv.loadDataWithBaseURL(null, viz.html, "text/html", "UTF-8", null)
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(viz.heightDp.dp),
+            )
+        }
+    }
+}
+
 @Composable
 fun CoachScreen(
     messages: List<ChatMessage>,
@@ -230,7 +449,7 @@ fun CoachScreen(
     voicePartialText: String = "",
     speechState: String = "idle",
     speakingText: String = "",
-    onSendChat: (String, Boolean) -> Unit,
+    onSendChat: (String, Boolean, List<ChatAttachmentDraft>) -> Unit,
     onExecuteWidgetAction: (String) -> Unit,
     onConfirmAllActions: (List<Long>) -> Unit = {},
     onCancelAllActions: (List<Long>) -> Unit = {},
@@ -238,23 +457,45 @@ fun CoachScreen(
     onStartVoiceInput: ((String) -> Unit) -> Unit,
     onSpeak: (String) -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var input by remember { mutableStateOf("") }
     var replyingTo by remember { mutableStateOf<ChatMessage?>(null) }
+    var pendingAttachments by remember { mutableStateOf<List<ChatAttachmentDraft>>(emptyList()) }
     val listState = rememberLazyListState()
+
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                uris.take(6).mapNotNull { uri ->
+                    runCatching { readAttachmentFromUri(context, uri) }.getOrNull()
+                }
+            }
+            if (loaded.isNotEmpty()) {
+                pendingAttachments = (pendingAttachments + loaded).take(6)
+            }
+        }
+    }
 
     fun submitText(raw: String, speak: Boolean) {
         val clean = raw.trim()
-        if (clean.isBlank()) return
+        val atts = pendingAttachments
+        if (clean.isBlank() && atts.isEmpty()) return
+        val effective = clean.ifBlank { "Please analyze the attached file(s): ${atts.take(3).joinToString(", ") { it.name }}" }
         val q = replyingTo
         val finalMsg = if (q != null) {
             val snippet = cleanCoachProse(extractReplyQuote(q.content).second).replace("\n", " ").take(110)
             val who = if (q.role == "user") "You" else "Coach"
-            "> $who: $snippet\n\n$clean"
+            "> $who: $snippet\n\n$effective"
         } else {
-            clean
+            effective
         }
         replyingTo = null
-        onSendChat(finalMsg, speak)
+        pendingAttachments = emptyList()
+        onSendChat(finalMsg, speak, atts)
     }
 
     val openPending = pendingActions.filter { it.status == "pending" }.sortedBy { it.id }
@@ -292,7 +533,10 @@ fun CoachScreen(
                 items(messages.size) { idx ->
                     val m = messages[idx]
                     val isUser = m.role == "user"
-                    val (quoteText, bodyText) = extractReplyQuote(m.content)
+                    val (quoteText, rawBodyText) = extractReplyQuote(m.content)
+                    val (bodyText, vizArtifacts, attMetas) = remember(m.id, m.content, m.artifactsJson) {
+                        parseMessageArtifacts(m.artifactsJson, rawBodyText, !isUser)
+                    }
                     val timeStr = formatChatTimestamp(m.createdAt)
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -326,6 +570,34 @@ fun CoachScreen(
                                             overflow = TextOverflow.Ellipsis,
                                             color = if (isUser) Color.White.copy(alpha = 0.88f) else InkSecondary,
                                         )
+                                    }
+                                }
+                                if (attMetas.isNotEmpty()) {
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.padding(bottom = 6.dp),
+                                    ) {
+                                        attMetas.forEach { a ->
+                                            val icon = when {
+                                                a.mimeType.startsWith("image/") -> "🖼"
+                                                a.mimeType.contains("pdf") -> "📄"
+                                                else -> "📎"
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(if (isUser) Color.Black.copy(alpha = 0.22f) else SurfaceTint)
+                                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                            ) {
+                                                Text(
+                                                    text = "$icon ${a.name}" + if (a.sizeBytes > 0) " • ${formatFileSize(a.sizeBytes)}" else "",
+                                                    fontSize = 11.5.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    color = if (isUser) Color.White else InkPrimary,
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                                 if (m.actionsApplied.isNotBlank()) {
@@ -390,6 +662,17 @@ fun CoachScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        // Live HTML/SVG Visualizations rendered cleanly in dark-mode WebView
+                        if (!isUser && vizArtifacts.isNotEmpty()) {
+                            vizArtifacts.forEach { viz ->
+                                Spacer(Modifier.height(8.dp))
+                                HtmlVisualizationCard(
+                                    viz = viz,
+                                    modifier = Modifier.fillMaxWidth(0.96f),
+                                )
                             }
                         }
 
@@ -558,7 +841,51 @@ fun CoachScreen(
             }
         }
 
-        // Sleek Pill Input Bar (Mic + Text + Send)
+        // Pending File Attachments Strip (Images, PDFs, Text/CSV)
+        if (pendingAttachments.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                pendingAttachments.forEachIndexed { idx, att ->
+                    val icon = when {
+                        att.mimeType.startsWith("image/") -> "🖼"
+                        att.mimeType.contains("pdf") -> "📄"
+                        else -> "📎"
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = SurfaceTint,
+                        border = BorderStroke(1.dp, BorderHairline),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        ) {
+                            Text(
+                                text = "$icon ${att.name} (${formatFileSize(att.sizeBytes)})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = InkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 180.dp),
+                            )
+                            IconButton(
+                                onClick = { pendingAttachments = pendingAttachments.filterIndexed { i, _ -> i != idx } },
+                                modifier = Modifier.size(22.dp),
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Remove file", tint = InkSecondary, modifier = Modifier.size(13.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sleek Pill Input Bar (Attach + Mic + Text + Send)
         Surface(
             shape = RoundedCornerShape(28.dp),
             color = SurfaceWhite,
@@ -573,12 +900,26 @@ fun CoachScreen(
             ) {
                 IconButton(
                     onClick = {
+                        filePicker.launch(arrayOf("image/*", "application/pdf", "text/*", "application/json", "text/csv", "*/*"))
+                    },
+                    enabled = !isBusy,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        Icons.Default.AttachFile,
+                        contentDescription = "Attach file",
+                        tint = if (pendingAttachments.isNotEmpty()) BrandAccent else InkSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                IconButton(
+                    onClick = {
                         onStartVoiceInput { spoken ->
                             if (spoken.isNotBlank()) submitText(spoken, true)
                         }
                     },
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(36.dp)
                         .clip(CircleShape)
                         .background(if (isVoiceListening) AlertRed else Color.Transparent),
                 ) {
@@ -592,7 +933,7 @@ fun CoachScreen(
                 TextField(
                     value = input,
                     onValueChange = { input = it },
-                    placeholder = { Text("Message or command...", color = InkSecondary) },
+                    placeholder = { Text("Message or attach file…", color = InkSecondary) },
                     singleLine = true,
                     colors = TextFieldDefaults.colors(
                         focusedContainerColor = Color.Transparent,
@@ -602,8 +943,9 @@ fun CoachScreen(
                     ),
                     modifier = Modifier.weight(1f),
                 )
+                val canSend = !isBusy && (input.isNotBlank() || pendingAttachments.isNotEmpty())
                 IconButton(
-                    enabled = !isBusy && input.isNotBlank(),
+                    enabled = canSend,
                     onClick = {
                         val txt = input
                         input = ""
@@ -612,12 +954,12 @@ fun CoachScreen(
                     modifier = Modifier
                         .size(38.dp)
                         .clip(CircleShape)
-                        .background(if (!isBusy && input.isNotBlank()) BrandAccent else Color.Transparent),
+                        .background(if (canSend) BrandAccent else Color.Transparent),
                 ) {
                     Icon(
                         Icons.AutoMirrored.Filled.Send,
                         contentDescription = "Send",
-                        tint = if (!isBusy && input.isNotBlank()) Color.White else InkSecondary,
+                        tint = if (canSend) Color.White else InkSecondary,
                         modifier = Modifier.size(18.dp),
                     )
                 }

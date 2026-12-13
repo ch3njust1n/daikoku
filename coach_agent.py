@@ -41,6 +41,7 @@ _SAFE_ANALYTICS_TABLES = (
     "budgets",
     "transactions",
     "daily_summaries",
+    "weekly_reports",
     "chat_messages",
     "pending_actions",
 )
@@ -314,20 +315,156 @@ def _build_macos_sandbox_profile(real_tmpdir: str, real_db_path: str) -> str:
     )
 
 
-def _exec_run_python(db_path: str, code: str, visualizations: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _wrap_viz_html(html: str) -> str:
+    """Ensure partial HTML/SVG fragments render cleanly in dark mode inside sandboxed iframes/WebViews."""
+    clean = (html or "").strip()
+    if not clean:
+        return ""
+    low = clean.lower()
+    if "<html" in low or "<!doctype" in low:
+        return clean
+    return (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<style>"
+        "*{box-sizing:border-box;}"
+        "html,body{margin:0;padding:0;background:#111317;color:#f8fafc;"
+        "font-family:-apple-system,BlinkMacSystemFont,'Inter',system-ui,sans-serif;overflow-x:hidden;}"
+        "svg{max-width:100%;height:auto;display:block;}"
+        "</style></head><body>"
+        f"{clean}"
+        "</body></html>"
+    )
+
+
+def _extract_inline_html_visualizations(
+    text: str,
+    visualizations: List[Dict[str, Any]],
+) -> str:
+    """Safety net: if the model wrote raw HTML/SVG charts inside prose text, extract them into visualizations."""
+    if not text:
+        return text
+    out = text
+
+    def _guess_title(snippet: str) -> str:
+        m_h = re.search(r"<h[1-4][^>]*>(.*?)</h[1-4]>", snippet, re.I | re.S)
+        if m_h:
+            t = re.sub(r"<[^>]+>", "", m_h.group(1)).strip()
+            if t:
+                return t[:70]
+        return "Interactive Chart"
+
+    def _add_viz(snippet: str) -> None:
+        s = snippet.strip()
+        if not s:
+            return
+        low = s.lower()
+        # Only promote rich visual HTML/SVG blocks (not tiny inline tags)
+        if not any(tag in low for tag in ("<svg", "<canvas", "<table", "<style", "<script", "style=")):
+            return
+        est_h = 380
+        m_ht = re.search(r"height\s*[:=]\s*[\"']?(\d{3})", s, re.I)
+        if m_ht:
+            est_h = max(260, min(620, int(m_ht.group(1)) + 140))
+        visualizations.append(
+            {
+                "title": _guess_title(s),
+                "html": _wrap_viz_html(s),
+                "height": est_h,
+            }
+        )
+
+    # 1. Extract fenced ```html ... ``` or ```svg ... ``` blocks
+    def _fence_repl(m: re.Match) -> str:
+        code = m.group(1)
+        if any(k in code.lower() for k in ("<svg", "<div", "<canvas", "<table", "<!doctype", "<html")):
+            _add_viz(code)
+            return ""
+        return m.group(0)
+
+    out = re.sub(r"```(?:html|svg)\s*\n([\s\S]*?)```", _fence_repl, out, flags=re.I)
+
+    # 2. Extract raw <!DOCTYPE html>...</html> or <html>...</html>
+    def _doc_repl(m: re.Match) -> str:
+        _add_viz(m.group(0))
+        return ""
+
+    out = re.sub(r"(?:<!DOCTYPE\s+html[^>]*>\s*)?<html\b[\s\S]*?</html>", _doc_repl, out, flags=re.I)
+
+    # 3. Extract raw top-level <div ...>...</div> blocks containing charts/styling (balanced tag scan)
+    while True:
+        m_div = re.search(r"<div\b[^>]*style\s*=", out, re.I)
+        if not m_div:
+            break
+        start = m_div.start()
+        depth = 0
+        end = -1
+        for tok in re.finditer(r"<(/?)div\b[^>]*>", out[start:], re.I):
+            if tok.group(1) == "/":
+                depth -= 1
+                if depth <= 0:
+                    end = start + tok.end()
+                    break
+            else:
+                depth += 1
+        if end == -1:
+            # Unclosed trailing <div> block (e.g. truncated output) — capture to end if it contains <svg or <canvas
+            tail = out[start:]
+            if "<svg" in tail.lower() or "<canvas" in tail.lower():
+                _add_viz(tail + "</div>")
+                out = out[:start]
+            break
+        block = out[start:end]
+        if any(k in block.lower() for k in ("<svg", "<canvas", "<table", "<h3", "<h2", "display:flex", "grid")):
+            _add_viz(block)
+            out = out[:start] + out[end:]
+        else:
+            break
+
+    # 4. Extract standalone raw <svg ...>...</svg>
+    def _svg_repl(m: re.Match) -> str:
+        _add_viz(m.group(0))
+        return ""
+
+    out = re.sub(r"<svg\b[\s\S]*?</svg>", _svg_repl, out, flags=re.I)
+    return re.sub(r"\n{3,}", "\n\n", out).strip()
+
+
+def _exec_run_python(
+    db_path: str,
+    code: str,
+    visualizations: List[Dict[str, Any]],
+    attachments: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     t0 = time.time()
     tmpdir = tempfile.mkdtemp(prefix="daikoku_py_")
     real_tmpdir = os.path.realpath(tmpdir)
     viz_path = os.path.join(real_tmpdir, "viz.json")
     sanitized_db = os.path.join(real_tmpdir, "analytics_ro.db")
     script_path = os.path.join(real_tmpdir, "run.py")
+    att_map: Dict[str, str] = {}
 
     try:
         _create_sanitized_readonly_db(db_path, sanitized_db)
 
+        # Copy any user-attached files read-only into sandbox tmpdir so Python can inspect CSV/TXT/JSON/PDFs
+        if attachments:
+            att_dir = os.path.join(real_tmpdir, "attachments")
+            os.makedirs(att_dir, exist_ok=True)
+            for idx, att in enumerate(attachments):
+                src_p = att.get("saved_path")
+                orig_name = str(att.get("name") or f"file_{idx}")
+                safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(orig_name))[:80] or f"file_{idx}"
+                dst_p = os.path.join(att_dir, f"{idx}_{safe_name}")
+                if src_p and os.path.isfile(src_p):
+                    shutil.copyfile(src_p, dst_p)
+                    os.chmod(dst_p, 0o400)
+                    att_map[orig_name] = dst_p
+
         prelude = f"""
 import sqlite3, json, math, statistics, random, datetime, collections, itertools, csv
 DB_PATH = {json.dumps(sanitized_db)}
+ATTACHMENTS = {json.dumps(att_map)}
 _VIZ_OUT = []
 
 def query(sql, params=()):
@@ -382,7 +519,7 @@ with open({json.dumps(viz_path)}, "w", encoding="utf-8") as _fh:
                 visualizations.append(
                     {
                         "title": str(v.get("title") or "Custom Visualization"),
-                        "html": str(v["html"]),
+                        "html": _wrap_viz_html(str(v["html"])),
                         "height": max(220, min(680, int(v.get("height") or 380))),
                     }
                 )
@@ -604,20 +741,87 @@ def _call_gemini_with_tools(
         return None, f"Gemini request error: {exc}"
 
 
+def _build_attachment_parts(attachments: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Convert uploaded files (images, PDFs, text/CSV/JSON/code) into Gemini API parts."""
+    import base64
+
+    parts: List[Dict[str, Any]] = []
+    if not attachments:
+        return parts
+
+    text_exts = {
+        ".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".yaml", ".yml",
+        ".log", ".py", ".js", ".ts", ".kt", ".java", ".sql", ".html", ".css", ".rtf",
+    }
+    inline_mimes = {
+        "application/pdf",
+        "image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/heic", "image/heif",
+    }
+
+    for att in attachments:
+        name = str(att.get("name") or "attachment").strip()
+        mime = str(att.get("mime_type") or "application/octet-stream").strip().lower()
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+        b64 = str(att.get("data_base64") or "").strip()
+        saved_path = att.get("saved_path")
+        raw_bytes: Optional[bytes] = None
+
+        if b64:
+            try:
+                raw_bytes = base64.b64decode(b64)
+            except Exception:
+                raw_bytes = None
+        elif saved_path and os.path.isfile(saved_path):
+            try:
+                with open(saved_path, "rb") as fh:
+                    raw_bytes = fh.read()
+                b64 = base64.b64encode(raw_bytes).decode("ascii")
+            except Exception:
+                raw_bytes = None
+
+        if not raw_bytes:
+            continue
+
+        ext = os.path.splitext(name.lower())[1]
+        is_inline = mime in inline_mimes or mime.startswith("image/")
+        is_text = mime.startswith("text/") or mime in ("application/json", "application/xml", "application/csv") or ext in text_exts
+
+        if is_inline:
+            parts.append({"text": f"[User attached file: {name} ({mime}, {len(raw_bytes):,} bytes)]"})
+            parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+        elif is_text:
+            decoded = raw_bytes.decode("utf-8", errors="replace")
+            truncated = len(decoded) > 40000
+            snippet = decoded[:40000]
+            note = " (truncated to first 40,000 chars; full file available in Python ATTACHMENTS)" if truncated else ""
+            parts.append({"text": f"[Attached text file: {name}{note}]\n```\n{snippet}\n```"})
+        else:
+            # Best-effort UTF-8 decode if mostly printable, else pass inlineData
+            try:
+                decoded = raw_bytes.decode("utf-8")
+                parts.append({"text": f"[Attached file: {name}]\n```\n{decoded[:40000]}\n```"})
+            except UnicodeDecodeError:
+                parts.append({"text": f"[User attached binary file: {name} ({mime}, {len(raw_bytes):,} bytes)]"})
+                parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+    return parts
+
+
 def run_coach_agent(
     user_message: str,
     chat_history: List[Dict[str, Any]],
     db: FinanceDB,
     snapshot_fn: Callable[[], Dict[str, Any]],
     settings: Dict[str, Any],
+    attachments: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, str, Dict[str, Any]]:
     """Run the multi-step tool-calling Coach Agent.
 
     Returns (reply_text, model_used, artifacts_dict).
     """
     api_key = (settings.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or "").strip()
-    model = (settings.get("gemini_model") or "gemini-4-hydrogen").strip()
-    thinking_level = (settings.get("gemini_thinking_level") or "AUTO").strip()
+    model = (settings.get("gemini_model") or "gemini-3-flash-preview").strip()
+    thinking_level = (settings.get("gemini_thinking_level") or "LOW").strip()
     snapshot = snapshot_fn()
 
     if not api_key:
@@ -637,27 +841,29 @@ def run_coach_agent(
         )
 
     system_prompt = (
-        "You are Daikoku's autonomous financial data-scientist & coach agent (similar to an ML/notebook agent). "
+        "You are Daikoku's fast, autonomous financial data-scientist & coach agent. "
         "You have direct access to tools to query the user's live SQLite database (query_database), "
-        "execute arbitrary Python 3 code (run_python), run stochastic multi-year wealth forecasts (run_financial_forecast), "
-        "render ANY arbitrary interactive HTML/SVG/Canvas/JS visualizations directly inside the chat (render_visualization), "
-        "and propose adding, modifying, or removing data in the system (modify_app_data).\n\n"
+        "execute sandboxed Python 3 code (run_python), run stochastic multi-year wealth forecasts (run_financial_forecast), "
+        "render interactive HTML/SVG/Canvas/JS visualizations (render_visualization), "
+        "and propose adding, modifying, or removing data in the system (modify_app_data). "
+        "You can also natively read any attached images, PDFs, receipts, invoices, statements, CSVs, or text files.\n\n"
         "Guidelines:\n"
-        "1. Whenever a user asks for charts, plots, distributions, Sankey flows, calculators, comparisons, deep breakdowns, or 'visualize ...', "
-        "ALWAYS call render_visualization (or run_python with emit_html) to build a crisp, interactive, self-contained HTML/SVG/Canvas visualization!\n"
-        "2. Whenever exact transaction/merchant/date/statistical calculations or record IDs are needed, use query_database or run_python rather than guessing.\n"
+        "1. VISUALIZATIONS: Whenever creating a chart, plot, diagram, or visual table, ALWAYS call the `render_visualization` tool (or `emit_html` inside `run_python`). "
+        "NEVER paste raw `<div>`, `<svg>`, `<canvas>`, `<style>`, or HTML code into your text reply — raw HTML in prose will NOT render as a chart!\n"
+        "2. SPEED & ACCURACY: Answer straightforward questions directly from the provided live snapshot without unnecessary tool loops. "
+        "Only call `query_database` or `run_python` when you need exact historical rows, record IDs, or custom statistical computations.\n"
         "3. DATA MODIFICATION CONFIRMATION POLICY (MANDATORY): Whenever the user asks to add, update, or remove ANY transaction, debt, budget, investment, or profile setting, "
         "first look up exact IDs/values with query_database if modifying/deleting, then call modify_app_data with a clear human-readable summary. "
         "modify_app_data stages the change for explicit confirmation — NEVER claim a staged change is already applied! Clearly summarize the exact proposed change(s) and ask the user to tap Confirm or reply 'confirm' to execute, or Cancel to discard. "
         "Only if the user explicitly replies confirming or cancelling a PREVIOUSLY pending action listed below, call resolve_pending_action.\n"
         "4. Never expose raw API keys or Plaid tokens.\n"
-        "5. Keep your final text response concise, insightful, and grounded in exact numbers.\n\n"
+        "5. Keep your final text response concise, well-formatted Markdown, and grounded in exact numbers.\n\n"
         + build_financial_context_text(snapshot)
         + pending_ctx
     )
 
     contents: List[Dict[str, Any]] = []
-    for msg in chat_history[-10:]:
+    for msg in chat_history[-8:]:
         if str(msg.get("model") or "").strip().lower() in ("local-fallback", "error"):
             continue
         role = "model" if msg.get("role") == "assistant" else "user"
@@ -668,22 +874,25 @@ def run_coach_agent(
             contents[-1]["parts"].append({"text": txt})
         else:
             contents.append({"role": role, "parts": [{"text": txt}]})
+
+    user_parts: List[Dict[str, Any]] = _build_attachment_parts(attachments)
+    user_parts.append({"text": user_message or "Please analyze the attached file(s)."})
     if contents and contents[-1]["role"] == "user":
-        contents[-1]["parts"].append({"text": user_message})
+        contents[-1]["parts"].extend(user_parts)
     else:
-        contents.append({"role": "user", "parts": [{"text": user_message}]})
+        contents.append({"role": "user", "parts": user_parts})
 
     tool_steps: List[Dict[str, Any]] = []
     visualizations: List[Dict[str, Any]] = []
     staged_actions: List[Dict[str, Any]] = []
     turn_created_action_ids = set()
 
-    # Primary Gemini 4 model + verified independent-quota fallbacks so 429/503 RPM bursts never drop a turn
+    # Fast primary model first (gemini-3-flash-preview responds in ~1-2s with LOW thinking) + independent fallbacks
     fallback_pool = (
-        "gemini-4-hydrogen",
         "gemini-3-flash-preview",
         "gemini-3.5-flash-lite",
         "gemini-flash-lite-latest",
+        "gemini-4-hydrogen",
     )
     model_candidates = _order_candidates_with_cooldown([model] + [m for m in fallback_pool if m != model])
 
@@ -691,22 +900,24 @@ def run_coach_agent(
         body, err = None, ""
         used_model = model
         for cand in list(model_candidates):
-            # Only pass thinking_level to Gemini 4 / 3-pro models that support it
-            cand_thinking = thinking_level if cand.startswith("gemini-4") else "AUTO"
+            # Use LOW thinking by default on Gemini 3/4 for snappy ~1.5-3s replies (unless user explicitly requested HIGH/MEDIUM)
+            eff_level = thinking_level.upper().strip()
+            if eff_level in ("", "AUTO"):
+                eff_level = "LOW"
+            cand_thinking = eff_level if (cand.startswith("gemini-3") or cand.startswith("gemini-4")) else "AUTO"
             body, err = _call_gemini_with_tools(
-                api_key, cand, system_prompt, contents, thinking_level=cand_thinking, timeout=22.0
+                api_key, cand, system_prompt, contents, thinking_level=cand_thinking, timeout=16.0
             )
             if body and not err:
                 used_model = cand
                 model = cand
                 _clear_model_cooldown(cand)
-                # Keep the healthy model FIRST for subsequent tool steps so we never re-hit a slow/429 model!
                 if model_candidates[0] != cand:
                     model_candidates = [cand] + [m for m in model_candidates if m != cand]
                 break
             if err and ("503" in err or "429" in err or "404" in err or "timed out" in err.lower() or "high demand" in err.lower()):
                 _mark_model_cooldown(cand)
-                time.sleep(0.2)
+                time.sleep(0.15)
                 continue
             break
 
@@ -730,7 +941,9 @@ def run_coach_agent(
 
         fn_calls = [p["functionCall"] for p in parts if isinstance(p, dict) and p.get("functionCall")]
         if not fn_calls:
-            final_text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+            raw_text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+            # Safety net: promote any inline raw HTML/SVG charts to proper sandboxed visualizations!
+            final_text = _extract_inline_html_visualizations(raw_text, visualizations)
             if not final_text and visualizations:
                 final_text = f"Here is your visualization ({visualizations[-1]['title']})."
             return final_text or "Done.", model, {
@@ -758,7 +971,7 @@ def run_coach_agent(
             elif name == "run_python":
                 code = str(args.get("code") or "")
                 purpose = str(args.get("purpose") or "Python script")
-                res = _exec_run_python(db.db_path, code, visualizations)
+                res = _exec_run_python(db.db_path, code, visualizations, attachments=attachments)
                 tool_steps.append(
                     {
                         "tool": "run_python",
@@ -772,7 +985,7 @@ def run_coach_agent(
                 html = str(args.get("html") or "")
                 height = max(220, min(680, int(args.get("height") or 360)))
                 if html.strip():
-                    visualizations.append({"title": title, "html": html, "height": height})
+                    visualizations.append({"title": title, "html": _wrap_viz_html(html), "height": height})
                 res = {"ok": True, "rendered": title}
                 tool_steps.append(
                     {

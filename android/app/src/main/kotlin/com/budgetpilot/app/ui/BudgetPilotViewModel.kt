@@ -12,6 +12,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import com.budgetpilot.app.data.BudgetPilotDbHelper
+import com.budgetpilot.app.data.ChatAttachmentDraft
 import com.budgetpilot.app.data.DashboardSnapshot
 import com.budgetpilot.app.data.DebtAccount
 import com.budgetpilot.app.data.PlaidClient
@@ -19,6 +20,9 @@ import com.budgetpilot.app.data.RentAffordabilityResult
 import com.budgetpilot.app.data.ServerClient
 import com.budgetpilot.app.data.TransactionItem
 import com.budgetpilot.app.data.UserProfile
+import com.budgetpilot.app.data.WeeklyAnomaly
+import com.budgetpilot.app.data.WeeklyCategorySpend
+import com.budgetpilot.app.data.WeeklyReportSummary
 import com.budgetpilot.app.engine.FinanceEngine
 import com.budgetpilot.app.notifications.CardAlertParser
 import com.budgetpilot.app.notifications.CdcSyncService
@@ -68,6 +72,12 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
     private val _pendingActions = MutableStateFlow<List<PendingAgentAction>>(emptyList())
     val pendingActions: StateFlow<List<PendingAgentAction>> = _pendingActions.asStateFlow()
 
+    private val _weeklyReport = MutableStateFlow<WeeklyReportSummary?>(null)
+    val weeklyReport: StateFlow<WeeklyReportSummary?> = _weeklyReport.asStateFlow()
+
+    private val _weeklyReportLoading = MutableStateFlow(false)
+    val weeklyReportLoading: StateFlow<Boolean> = _weeklyReportLoading.asStateFlow()
+
     val cdcStatus: StateFlow<String> = CdcSyncService.status
     val cdcStatusDetail: StateFlow<String> = CdcSyncService.statusDetail
     val remoteAgentTyping: StateFlow<Boolean> = CdcSyncService.remoteAgentTyping
@@ -75,12 +85,116 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
     init {
         refresh()
         syncChatFromServerQuietly()
+        fetchWeeklyReportQuietly()
         viewModelScope.launch {
             CdcSyncService.lastEventTick.collect { seq ->
                 if (seq > 0L) {
                     refresh()
                     syncChatFromServerQuietly()
+                    fetchWeeklyReportQuietly()
                 }
+            }
+        }
+    }
+
+    private fun parseWeeklyReport(obj: JSONObject?): WeeklyReportSummary? {
+        if (obj == null) return null
+        val ws = obj.optString("week_start", "")
+        if (ws.isBlank()) return null
+        val anomalies = mutableListOf<WeeklyAnomaly>()
+        val aArr = obj.optJSONArray("anomalies")
+        if (aArr != null) {
+            for (i in 0 until aArr.length()) {
+                val a = aArr.optJSONObject(i) ?: continue
+                anomalies += WeeklyAnomaly(
+                    type = a.optString("type", ""),
+                    severity = a.optString("severity", "watch"),
+                    category = a.optString("category", ""),
+                    title = a.optString("title", ""),
+                    detail = a.optString("detail", ""),
+                    monthlyImpact = a.optDouble("monthly_impact", 0.0),
+                )
+            }
+        }
+        val categories = mutableListOf<WeeklyCategorySpend>()
+        val cArr = obj.optJSONArray("categories")
+        if (cArr != null) {
+            for (i in 0 until cArr.length()) {
+                val c = cArr.optJSONObject(i) ?: continue
+                categories += WeeklyCategorySpend(
+                    category = c.optString("category", ""),
+                    thisWeek = c.optDouble("this_week", 0.0),
+                    baselineWeeklyAvg = c.optDouble("baseline_weekly_avg", 0.0),
+                    txCount = c.optInt("tx_count", 0),
+                    status = c.optString("status", "normal"),
+                )
+            }
+        }
+        return WeeklyReportSummary(
+            weekStart = ws,
+            weekEnd = obj.optString("week_end", ""),
+            totalSpent = obj.optDouble("total_spent", 0.0),
+            baselineWeeklyAvg = obj.optDouble("baseline_weekly_avg", 0.0),
+            monthlyDriftDollars = obj.optDouble("monthly_drift_dollars", 0.0),
+            debtFreeDelayMonths = obj.optInt("debt_free_delay_months", 0),
+            extraInterestCost = obj.optDouble("extra_interest_cost", 0.0),
+            status = obj.optString("status", "on_track"),
+            summaryText = obj.optString("summary_text", ""),
+            anomalies = anomalies,
+            categories = categories,
+        )
+    }
+
+    private fun fetchWeeklyReportQuietly() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = db.getSettings()
+            if (s.cdcServerUrl.isBlank()) return@launch
+            runCatching {
+                val res = ServerClient.request(
+                    settings = s,
+                    pathWithQuery = "/api/reports/weekly",
+                    method = "GET",
+                    connectTimeoutMs = 5_000,
+                    readTimeoutMs = 8_000,
+                )
+                if (res.isSuccess) {
+                    val obj = JSONObject(res.body)
+                    parseWeeklyReport(obj.optJSONObject("latest"))?.let { _weeklyReport.value = it }
+                }
+            }
+        }
+    }
+
+    fun generateWeeklyReportNow() {
+        if (_weeklyReportLoading.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _weeklyReportLoading.value = true
+            try {
+                val s = db.getSettings()
+                if (s.cdcServerUrl.isBlank()) {
+                    _message.value = "Server URL not configured."
+                    return@launch
+                }
+                val res = ServerClient.request(
+                    settings = s,
+                    pathWithQuery = "/api/reports/weekly/generate",
+                    method = "POST",
+                    jsonBody = "{}",
+                    connectTimeoutMs = 6_000,
+                    readTimeoutMs = 30_000,
+                    retryOnReadTimeout = false,
+                )
+                if (res.isSuccess) {
+                    val obj = JSONObject(res.body)
+                    parseWeeklyReport(obj.optJSONObject("report"))?.let { _weeklyReport.value = it }
+                    _message.value = "Weekly spending & habit report updated!"
+                } else {
+                    _message.value = "Could not refresh weekly report (HTTP ${res.code})"
+                }
+            } catch (e: Exception) {
+                _message.value = "Weekly report error: ${e.message}"
+            } finally {
+                _weeklyReportLoading.value = false
             }
         }
     }
@@ -138,6 +252,7 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
             if (s.cdcServerUrl.isBlank()) return@launch
             if (ServerClient.probeHealth(s)) {
                 syncChatFromServerQuietly()
+                fetchWeeklyReportQuietly()
             }
         }
     }
@@ -682,34 +797,73 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    fun sendChat(prompt: String, autoSpeak: Boolean) {
-        val clean = prompt.trim()
-        if (clean.isBlank() || _busy.value) return
+    fun sendChat(
+        prompt: String,
+        autoSpeak: Boolean,
+        attachments: List<ChatAttachmentDraft> = emptyList(),
+    ) {
+        val cleanInput = prompt.trim()
+        if ((cleanInput.isBlank() && attachments.isEmpty()) || _busy.value) return
+        val clean = cleanInput.ifBlank {
+            "Please analyze the attached file(s): ${attachments.take(3).joinToString(", ") { it.name }}"
+        }
         val clientMsgId = java.util.UUID.randomUUID().toString()
         viewModelScope.launch(Dispatchers.IO) {
             _busy.value = true
             try {
                 val history = db.listChatMessages(20)
-                db.addChatMessage("user", clean)
+                val optimisticArt = if (attachments.isNotEmpty()) {
+                    JSONObject().put(
+                        "attachments",
+                        JSONArray().apply {
+                            attachments.forEach { a ->
+                                put(
+                                    JSONObject()
+                                        .put("name", a.name)
+                                        .put("mime_type", a.mimeType)
+                                        .put("size", a.sizeBytes),
+                                )
+                            }
+                        },
+                    ).toString()
+                } else {
+                    ""
+                }
+                db.addChatMessage("user", clean, artifactsJson = optimisticArt)
                 _snapshot.value = db.buildSnapshot()
 
                 val settings = db.getSettings()
                 val baseUrl = settings.cdcServerUrl.trim().trimEnd('/')
 
-                // 1. Prefer routing through Mac Server's full tool-calling Gemini 4 Agent (SQL + Python + Forecast + Sync!)
+                // 1. Prefer routing through Mac Server's full tool-calling Gemini Agent (SQL + Python + Forecast + Files + Sync!)
                 var handledByServer = false
                 if (baseUrl.isNotBlank()) {
                     try {
-                        val reqJson = JSONObject()
+                        val reqObj = JSONObject()
                             .put("message", clean)
                             .put("client_msg_id", clientMsgId)
-                            .toString()
+                        if (attachments.isNotEmpty()) {
+                            reqObj.put(
+                                "attachments",
+                                JSONArray().apply {
+                                    attachments.forEach { a ->
+                                        put(
+                                            JSONObject()
+                                                .put("name", a.name)
+                                                .put("mime_type", a.mimeType)
+                                                .put("data_base64", a.dataBase64),
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                        val reqJson = reqObj.toString()
                         val res = ServerClient.request(
                             settings = settings,
                             pathWithQuery = "/api/chat",
                             method = "POST",
                             jsonBody = reqJson,
-                            connectTimeoutMs = 6_000,
+                            connectTimeoutMs = 8_000,
                             readTimeoutMs = 120_000,
                             retryOnReadTimeout = false,
                         )

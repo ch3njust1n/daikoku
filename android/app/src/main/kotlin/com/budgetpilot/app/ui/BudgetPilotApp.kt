@@ -98,6 +98,8 @@ fun BudgetPilotApp(
     val speechEvent by viewModel.lastAssistantSpeech.collectAsState()
     val pendingActions by viewModel.pendingActions.collectAsState()
     val remoteAgentTyping by viewModel.remoteAgentTyping.collectAsState()
+    val weeklyReport by viewModel.weeklyReport.collectAsState()
+    val weeklyReportLoading by viewModel.weeklyReportLoading.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
@@ -285,6 +287,9 @@ fun BudgetPilotApp(
                     )
                     1 -> SpendingScreen(
                         snap = current,
+                        weeklyReport = weeklyReport,
+                        weeklyReportLoading = weeklyReportLoading,
+                        onRefreshWeeklyReport = { viewModel.generateWeeklyReportNow() },
                         onSaveBudgetCap = { cat, lim, kind -> viewModel.updateBudgetCap(cat, lim, kind) },
                         onUpdateTx = { id, m, c -> viewModel.updateTransaction(id, m, c) },
                         onDeleteTx = { viewModel.deleteTransaction(it) },
@@ -303,7 +308,7 @@ fun BudgetPilotApp(
                         voicePartialText = voicePartialText,
                         speechState = speechState,
                         speakingText = speakingText,
-                        onSendChat = { msg, speak -> viewModel.sendChat(msg, speak) },
+                        onSendChat = { msg, speak, atts -> viewModel.sendChat(msg, speak, atts) },
                         onExecuteWidgetAction = { actionJson -> viewModel.executeWidgetAction(actionJson) },
                         onConfirmAllActions = { ids -> viewModel.confirmAllPendingActions(ids) },
                         onCancelAllActions = { ids -> viewModel.cancelAllPendingActions(ids) },

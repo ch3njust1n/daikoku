@@ -224,6 +224,25 @@ class FinanceDB:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS weekly_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    week_start TEXT NOT NULL,
+                    week_end TEXT NOT NULL,
+                    total_spent REAL NOT NULL DEFAULT 0.0,
+                    baseline_weekly_avg REAL NOT NULL DEFAULT 0.0,
+                    monthly_drift_dollars REAL NOT NULL DEFAULT 0.0,
+                    debt_free_delay_months INTEGER NOT NULL DEFAULT 0,
+                    extra_interest_cost REAL NOT NULL DEFAULT 0.0,
+                    status TEXT NOT NULL DEFAULT 'on_track',
+                    anomalies_json TEXT NOT NULL DEFAULT '[]',
+                    categories_json TEXT NOT NULL DEFAULT '[]',
+                    analysis_json TEXT NOT NULL DEFAULT '{}',
+                    summary_text TEXT NOT NULL,
+                    model TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    UNIQUE(week_start, week_end)
+                );
+
                 CREATE TABLE IF NOT EXISTS notification_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     channel TEXT NOT NULL,
@@ -427,6 +446,20 @@ class FinanceDB:
                     VALUES ('budgets', 'DELETE', OLD.category, json_object('category', OLD.category));
                 END;
 
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_weekly_report_insert
+                AFTER INSERT ON weekly_reports
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES ('weekly_reports', 'INSERT', CAST(NEW.id AS TEXT), json_object('week_start', NEW.week_start, 'week_end', NEW.week_end, 'status', NEW.status));
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_cdc_weekly_report_update
+                AFTER UPDATE ON weekly_reports
+                BEGIN
+                    INSERT INTO cdc_events (table_name, op, record_id, payload_json)
+                    VALUES ('weekly_reports', 'UPDATE', CAST(NEW.id AS TEXT), json_object('week_start', NEW.week_start, 'week_end', NEW.week_end, 'status', NEW.status));
+                END;
+
                 CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_actions(status);
                 CREATE INDEX IF NOT EXISTS idx_tx_date_amt ON transactions(date, amount);
                 """
@@ -463,8 +496,8 @@ class FinanceDB:
             # Ensure webhook secret & default settings exist
             default_settings = {
                 "gemini_api_key": os.environ.get("GEMINI_API_KEY", ""),
-                "gemini_model": "gemini-4-hydrogen",
-                "gemini_thinking_level": "AUTO",
+                "gemini_model": "gemini-3-flash-preview",
+                "gemini_thinking_level": "LOW",
                 "ntfy_enabled": "0",
                 "ntfy_server": "https://ntfy.sh",
                 "ntfy_topic": os.environ.get("NTFY_TOPIC", f"budgetpilot-{secrets.token_hex(4)}"),
@@ -967,6 +1000,95 @@ class FinanceDB:
             )
             row = conn.execute("SELECT * FROM daily_summaries WHERE id = ?", (cur.lastrowid,)).fetchone()
             return dict(row)
+
+    def upsert_weekly_report(
+        self,
+        analysis: Dict[str, Any],
+        summary_text: str,
+        model: str = "",
+    ) -> Dict[str, Any]:
+        import json as _json
+
+        now = datetime.now().isoformat(timespec="seconds")
+        wk_start = str(analysis.get("week_start") or "")
+        wk_end = str(analysis.get("week_end") or "")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO weekly_reports (
+                    week_start, week_end, total_spent, baseline_weekly_avg,
+                    monthly_drift_dollars, debt_free_delay_months, extra_interest_cost,
+                    status, anomalies_json, categories_json, analysis_json,
+                    summary_text, model, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(week_start, week_end) DO UPDATE SET
+                    total_spent = excluded.total_spent,
+                    baseline_weekly_avg = excluded.baseline_weekly_avg,
+                    monthly_drift_dollars = excluded.monthly_drift_dollars,
+                    debt_free_delay_months = excluded.debt_free_delay_months,
+                    extra_interest_cost = excluded.extra_interest_cost,
+                    status = excluded.status,
+                    anomalies_json = excluded.anomalies_json,
+                    categories_json = excluded.categories_json,
+                    analysis_json = excluded.analysis_json,
+                    summary_text = excluded.summary_text,
+                    model = excluded.model,
+                    created_at = excluded.created_at
+                """,
+                (
+                    wk_start,
+                    wk_end,
+                    float(analysis.get("total_spent") or 0.0),
+                    float(analysis.get("baseline_weekly_avg") or 0.0),
+                    float(analysis.get("monthly_drift_dollars") or 0.0),
+                    int(analysis.get("debt_free_delay_months") or 0),
+                    float(analysis.get("extra_interest_cost") or 0.0),
+                    str(analysis.get("status") or "on_track"),
+                    _json.dumps(analysis.get("anomalies") or []),
+                    _json.dumps(analysis.get("categories") or []),
+                    _json.dumps(analysis),
+                    str(summary_text or ""),
+                    str(model or ""),
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM weekly_reports WHERE week_start = ? AND week_end = ?",
+                (wk_start, wk_end),
+            ).fetchone()
+            return self._hydrate_weekly_report(dict(row))
+
+    def _hydrate_weekly_report(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        import json as _json
+
+        for src, dst, default in (
+            ("anomalies_json", "anomalies", []),
+            ("categories_json", "categories", []),
+            ("analysis_json", "analysis", {}),
+        ):
+            try:
+                row[dst] = _json.loads(row.get(src) or "") if row.get(src) else default
+            except Exception:
+                row[dst] = default
+        return row
+
+    def list_weekly_reports(self, limit: int = 12) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM weekly_reports ORDER BY week_end DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [self._hydrate_weekly_report(dict(r)) for r in rows]
+
+    def has_recent_weekly_report(self, max_age_days: int = 6) -> bool:
+        cutoff = (date.today() - timedelta(days=max_age_days)).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM weekly_reports WHERE week_end >= ? LIMIT 1",
+                (cutoff,),
+            ).fetchone()
+            return row is not None
 
     # ------------------------------------------------------------------
     # Settings & Notification Logs

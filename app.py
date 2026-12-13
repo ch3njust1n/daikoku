@@ -6,6 +6,7 @@ Zero external dependencies: runs on standard Python 3.9+ and SQLite.
 """
 
 import argparse
+import base64
 import csv
 from datetime import date, datetime, timedelta
 from http import HTTPStatus
@@ -17,11 +18,13 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import socket
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
+import uuid
 
 from analytics import run_spending_analytics
 from coach_agent import (
@@ -48,10 +51,88 @@ from plaid_sync import (
     create_hosted_link,
     sync_plaid_to_server_db,
 )
+from weekly_reports import generate_weekly_spending_report
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
+ATTACHMENTS_DIR = os.path.join(BASE_DIR, "attachments")
+
+
+def _save_chat_attachments(raw_list: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Validate & save uploaded chat attachments (images, PDFs, text/CSV/code) with 0600 permissions.
+
+    Returns (internal_attachments_for_agent, public_metadata_for_chat_ui).
+    """
+    if not isinstance(raw_list, list) or not raw_list:
+        return [], []
+    os.makedirs(ATTACHMENTS_DIR, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(ATTACHMENTS_DIR, 0o700)
+    except OSError:
+        pass
+
+    internal: List[Dict[str, Any]] = []
+    public: List[Dict[str, Any]] = []
+    total_bytes = 0
+    max_per_file = 12 * 1024 * 1024  # 12 MB
+    max_total = 18 * 1024 * 1024     # 18 MB
+
+    for item in raw_list[:6]:
+        if not isinstance(item, dict):
+            continue
+        name = os.path.basename(str(item.get("name") or "file").strip())[:120] or "file"
+        mime = str(item.get("mime_type") or "").strip().lower()
+        b64_raw = str(item.get("data_base64") or "").strip()
+        if not b64_raw:
+            continue
+        # Strip optional data: URL prefix if browser passed FileReader.readAsDataURL
+        if b64_raw.startswith("data:") and "," in b64_raw:
+            hdr, b64_raw = b64_raw.split(",", 1)
+            if not mime and ";" in hdr:
+                mime = hdr[5:].split(";", 1)[0].strip().lower()
+        try:
+            raw_bytes = base64.b64decode(b64_raw, validate=False)
+        except Exception:
+            continue
+        if not raw_bytes or len(raw_bytes) > max_per_file:
+            continue
+        if total_bytes + len(raw_bytes) > max_total:
+            continue
+        total_bytes += len(raw_bytes)
+
+        if not mime:
+            guessed, _ = mimetypes.guess_type(name)
+            mime = (guessed or "application/octet-stream").lower()
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+
+        ext = os.path.splitext(name.lower())[1]
+        if not re.match(r"^\.[a-z0-9]{1,8}$", ext):
+            ext = mimetypes.guess_extension(mime) or ""
+            if not re.match(r"^\.[a-z0-9]{1,8}$", ext):
+                ext = ""
+        att_id = f"{uuid.uuid4().hex}{ext}"
+        dst_path = os.path.join(ATTACHMENTS_DIR, att_id)
+        with open(dst_path, "wb") as fh:
+            fh.write(raw_bytes)
+        try:
+            os.chmod(dst_path, 0o600)
+        except OSError:
+            pass
+
+        clean_b64 = base64.b64encode(raw_bytes).decode("ascii")
+        meta = {
+            "id": att_id,
+            "name": name,
+            "mime_type": mime,
+            "size": len(raw_bytes),
+            "url": f"/api/attachments/{att_id}",
+        }
+        public.append(meta)
+        internal.append({**meta, "saved_path": dst_path, "data_base64": clean_b64})
+
+    return internal, public
 
 _AGENT_TYPING_LOCK = threading.Lock()
 _ACTIVE_AGENT_RUNS = 0
@@ -338,6 +419,7 @@ def build_full_snapshot(db: FinanceDB, server_port: int = 8765) -> Dict[str, Any
         "analytics": analytics,
         "recent_transactions": transactions[:250],
         "daily_summaries": db.list_daily_summaries(limit=15),
+        "weekly_reports": db.list_weekly_reports(limit=12),
         "notification_logs": db.list_notification_logs(limit=25),
         "processed_emails": db.list_processed_emails(limit=15),
         "settings": mask_settings(settings),
@@ -476,6 +558,60 @@ class DailySummaryScheduler(threading.Thread):
             except Exception:
                 # Never crash background thread
                 continue
+
+
+class WeeklyReportScheduler(threading.Thread):
+    """Generates a Weekly Spending & Behavioral Deviation Report every Sunday (or if missing for this week)."""
+
+    def __init__(self, db: FinanceDB, port: int):
+        super().__init__(daemon=True)
+        self.db = db
+        self.port = port
+        self._stop_event = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def run(self) -> None:
+        if not self._stop_event.wait(8.0):
+            try:
+                if not self.db.has_recent_weekly_report(max_age_days=6):
+                    self._run_once(push=False)
+            except Exception:
+                pass
+
+        while not self._stop_event.wait(300.0):
+            try:
+                now = datetime.now()
+                if now.weekday() == 6 and now.hour >= 19:
+                    if not self.db.has_recent_weekly_report(max_age_days=5):
+                        self._run_once(push=True)
+            except Exception:
+                pass
+
+    def _run_once(self, push: bool = False) -> None:
+        settings = self.db.get_settings()
+        snapshot = build_full_snapshot(self.db, self.port)
+        analysis, summary_text, model_used = generate_weekly_spending_report(snapshot, settings)
+        self.db.upsert_weekly_report(analysis, summary_text, model=model_used)
+        if push and settings.get("ntfy_enabled") == "1" and settings.get("ntfy_topic"):
+            plain = re.sub(r"\*\*", "", summary_text)
+            ok, err = send_ntfy_push(
+                settings.get("ntfy_server", "https://ntfy.sh"),
+                settings.get("ntfy_topic", ""),
+                title=f"Daikoku Weekly Report ({analysis['week_start']}–{analysis['week_end']})",
+                message=plain[:900],
+                priority="high" if analysis.get("status") == "off_track" else "default",
+                tags="bar_chart,warning" if analysis.get("status") == "off_track" else "bar_chart,white_check_mark",
+            )
+            self.db.log_notification(
+                channel="ntfy_android",
+                title=f"Weekly Report ({analysis['week_end']})",
+                message=plain[:300],
+                priority="default",
+                status="sent" if ok else "failed",
+                error=err,
+            )
 
 
 class EmailSyncScheduler(threading.Thread):
@@ -634,7 +770,7 @@ def make_handler(db: FinanceDB, server_port: int):
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0:
                 return {}
-            body = self.rfile.read(min(length, 2_000_000))
+            body = self.rfile.read(min(length, 22_000_000))
             if not body:
                 return {}
             return json.loads(body.decode("utf-8"))
@@ -760,6 +896,30 @@ def make_handler(db: FinanceDB, server_port: int):
                         seen_gen = db.wait_for_change(seen_gen, timeout=wait_for)
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
+                return
+
+            if path == "/api/reports/weekly":
+                reports = db.list_weekly_reports(limit=12)
+                return self._send_json({"reports": reports, "latest": reports[0] if reports else None})
+
+            m_att = re.match(r"^/api/attachments/([a-f0-9]{32}(?:\.[a-z0-9]{1,8})?)$", path)
+            if m_att:
+                att_id = m_att.group(1)
+                att_root = os.path.realpath(ATTACHMENTS_DIR)
+                full_att = os.path.realpath(os.path.join(att_root, att_id))
+                if os.path.commonpath([att_root, full_att]) != att_root or not os.path.isfile(full_att):
+                    return self._send_json({"error": "Attachment not found"}, status=404)
+                mime, _ = mimetypes.guess_type(full_att)
+                with open(full_att, "rb") as fh:
+                    raw = fh.read()
+                self.send_response(200)
+                self.send_header("Content-Type", mime or "application/octet-stream")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "private, max-age=3600")
+                self.send_header("Content-Disposition", f'inline; filename="{att_id}"')
+                self._send_security_and_cors_headers()
+                self.end_headers()
+                self.wfile.write(raw)
                 return
 
             if path == "/api/gemini/models":
@@ -909,8 +1069,12 @@ def make_handler(db: FinanceDB, server_port: int):
                 if path == "/api/chat":
                     user_msg = str(body.get("message") or "").strip()
                     client_msg_id = str(body.get("client_msg_id") or "").strip()
-                    if not user_msg:
-                        return self._send_json({"error": "Message cannot be empty"}, status=400)
+                    raw_attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+                    if not user_msg and not raw_attachments:
+                        return self._send_json({"error": "Message or attachment required"}, status=400)
+                    if not user_msg and raw_attachments:
+                        names = ", ".join(str(a.get("name") or "file") for a in raw_attachments[:3])
+                        user_msg = f"Please analyze the attached file(s): {names}"
                     if _is_duplicate_chat_request(client_msg_id, user_msg, db):
                         msgs = db.list_chat_messages(limit=80)
                         last_asst = next((m for m in reversed(msgs) if m.get("role") == "assistant"), None)
@@ -923,16 +1087,19 @@ def make_handler(db: FinanceDB, server_port: int):
                                 "snapshot": build_full_snapshot(db, server_port),
                             }
                         )
+                    internal_atts, public_atts = _save_chat_attachments(raw_attachments)
                     history = db.list_chat_messages(limit=20)
                     _set_agent_run_delta(1, db)
                     try:
-                        db.add_chat_message("user", user_msg)
+                        user_art = json.dumps({"attachments": public_atts}) if public_atts else ""
+                        db.add_chat_message("user", user_msg, artifacts_json=user_art)
                         reply, model_used, artifacts = run_coach_agent(
                             user_msg,
                             history,
                             db,
                             lambda: build_full_snapshot(db, server_port),
                             db.get_settings(),
+                            attachments=internal_atts,
                         )
                         saved_reply = db.add_chat_message(
                             "assistant",
@@ -947,6 +1114,20 @@ def make_handler(db: FinanceDB, server_port: int):
                             "reply": saved_reply,
                             "messages": db.list_chat_messages(limit=80),
                             "pending_actions": db.list_pending_actions(limit=30),
+                            "snapshot": build_full_snapshot(db, server_port),
+                        }
+                    )
+
+                if path == "/api/reports/weekly/generate":
+                    snapshot = build_full_snapshot(db, server_port)
+                    settings = db.get_settings()
+                    analysis, summary_text, model_used = generate_weekly_spending_report(snapshot, settings)
+                    saved = db.upsert_weekly_report(analysis, summary_text, model=model_used)
+                    return self._send_json(
+                        {
+                            "ok": True,
+                            "report": saved,
+                            "reports": db.list_weekly_reports(limit=12),
                             "snapshot": build_full_snapshot(db, server_port),
                         }
                     )
@@ -1399,6 +1580,7 @@ def make_handler(db: FinanceDB, server_port: int):
                             "investments": db.list_investments(),
                             "transactions": recent_tx,
                             "chat_messages": db.list_chat_messages(limit=80),
+                            "weekly_reports": db.list_weekly_reports(limit=12),
                             "summary": {
                                 "backed_up_tx": backed_up_tx,
                                 "backed_up_debts": backed_up_debts,
@@ -1521,6 +1703,8 @@ def main() -> None:
     db = FinanceDB(args.db)
     scheduler = DailySummaryScheduler(db, args.port)
     scheduler.start()
+    weekly_scheduler = WeeklyReportScheduler(db, args.port)
+    weekly_scheduler.start()
     email_scheduler = EmailSyncScheduler(db, args.port)
     email_scheduler.start()
     plaid_scheduler = PlaidSyncScheduler(db)
@@ -1556,6 +1740,7 @@ def main() -> None:
         print("\nShutting down Daikoku...")
     finally:
         scheduler.stop()
+        weekly_scheduler.stop()
         email_scheduler.stop()
         plaid_scheduler.stop()
         server.server_close()
