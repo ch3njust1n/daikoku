@@ -14,10 +14,12 @@ import java.net.URLEncoder
 import com.budgetpilot.app.data.BudgetPilotDbHelper
 import com.budgetpilot.app.data.ChatAttachmentDraft
 import com.budgetpilot.app.data.ChatThread
+import com.budgetpilot.app.data.CustomEstimateItem
 import com.budgetpilot.app.data.DashboardSnapshot
 import com.budgetpilot.app.data.DebtAccount
 import com.budgetpilot.app.data.PlaidClient
 import com.budgetpilot.app.data.RentAffordabilityResult
+import com.budgetpilot.app.data.SavedPayoffPlan
 import com.budgetpilot.app.data.ServerClient
 import com.budgetpilot.app.data.TransactionItem
 import com.budgetpilot.app.data.UserProfile
@@ -85,20 +87,99 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
     private val _weeklyReportLoading = MutableStateFlow(false)
     val weeklyReportLoading: StateFlow<Boolean> = _weeklyReportLoading.asStateFlow()
 
+    private val _savedPayoffPlan = MutableStateFlow<SavedPayoffPlan?>(null)
+    val savedPayoffPlan: StateFlow<SavedPayoffPlan?> = _savedPayoffPlan.asStateFlow()
+
     val cdcStatus: StateFlow<String> = CdcSyncService.status
     val cdcStatusDetail: StateFlow<String> = CdcSyncService.statusDetail
     val remoteAgentTyping: StateFlow<Boolean> = CdcSyncService.remoteAgentTyping
 
     init {
+        loadLocalPayoffPlan()
         refresh()
         syncChatFromServerQuietly()
         fetchWeeklyReportQuietly()
+        fetchPayoffPlanQuietly()
         viewModelScope.launch {
             CdcSyncService.lastEventTick.collect { seq ->
                 if (seq > 0L) {
                     refresh()
                     syncChatFromServerQuietly()
                     fetchWeeklyReportQuietly()
+                    fetchPayoffPlanQuietly()
+                }
+            }
+        }
+    }
+
+    private fun parsePayoffPlan(obj: JSONObject?): SavedPayoffPlan? {
+        if (obj == null) return null
+        val customList = mutableListOf<CustomEstimateItem>()
+        val cArr = obj.optJSONArray("custom_items")
+        if (cArr != null) {
+            for (i in 0 until cArr.length()) {
+                val c = cArr.optJSONObject(i) ?: continue
+                val n = c.optString("name", "").trim()
+                val a = c.optDouble("amount", 0.0)
+                if (n.isNotBlank() && a > 0.0) customList += CustomEstimateItem(n, a)
+            }
+        }
+        val defaultGross = _snapshot.value?.profile?.grossAnnual?.takeIf { it > 0.0 } ?: 135000.0
+        val defaultRent = _snapshot.value?.profile?.candidateRent ?: 2200.0
+        val defaultUtil = _snapshot.value?.profile?.utilitiesMonthly ?: 175.0
+        return SavedPayoffPlan(
+            strategy = if (obj.optString("strategy", "avalanche").lowercase() == "snowball") "snowball" else "avalanche",
+            grossAnnual = obj.optDouble("gross_annual", defaultGross).takeIf { !it.isNaN() && it > 0.0 } ?: defaultGross,
+            extraMonthly = obj.optDouble("extra_monthly", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+            monthlyDebtBudget = obj.optDouble("monthly_debt_budget", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+            estRent = obj.optDouble("est_rent", defaultRent).takeIf { !it.isNaN() } ?: defaultRent,
+            estUtilities = obj.optDouble("est_utilities", defaultUtil).takeIf { !it.isNaN() } ?: defaultUtil,
+            estFood = obj.optDouble("est_food", 650.0).takeIf { !it.isNaN() } ?: 650.0,
+            estOtherLiving = obj.optDouble("est_other_living", 600.0).takeIf { !it.isNaN() } ?: 600.0,
+            estSavings = obj.optDouble("est_savings", 400.0).takeIf { !it.isNaN() } ?: 400.0,
+            estInvest = obj.optDouble("est_invest", 300.0).takeIf { !it.isNaN() } ?: 300.0,
+            lumpSum = obj.optDouble("lump_sum", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+            years = obj.optInt("years", 5).coerceIn(3, 10),
+            expectedReturnPct = obj.optDouble("expected_return_pct", 8.0).takeIf { !it.isNaN() } ?: 8.0,
+            inflationPct = obj.optDouble("inflation_pct", 3.0).takeIf { !it.isNaN() } ?: 3.0,
+            realDollars = obj.optBoolean("real_dollars", true),
+            customItems = customList,
+            debtFreeDate = obj.optString("debt_free_date", ""),
+            cardsPaidDate = obj.optString("cards_paid_date", ""),
+            savedAt = obj.optString("saved_at", ""),
+        )
+    }
+
+    private fun loadLocalPayoffPlan() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val raw = db.getSavedPayoffPlanJson().trim()
+            if (raw.isNotBlank()) {
+                runCatching { parsePayoffPlan(JSONObject(raw)) }.getOrNull()?.let {
+                    _savedPayoffPlan.value = it
+                }
+            }
+        }
+    }
+
+    private fun fetchPayoffPlanQuietly() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = db.getSettings()
+            if (s.cdcServerUrl.isBlank()) return@launch
+            runCatching {
+                val res = ServerClient.request(
+                    settings = s,
+                    pathWithQuery = "/api/payoff-plan",
+                    method = "GET",
+                    connectTimeoutMs = 5_000,
+                    readTimeoutMs = 8_000,
+                )
+                if (res.isSuccess) {
+                    val obj = JSONObject(res.body)
+                    val planObj = obj.optJSONObject("payoff_plan")
+                    if (planObj != null) {
+                        db.savePayoffPlanJson(planObj.toString())
+                        parsePayoffPlan(planObj)?.let { _savedPayoffPlan.value = it }
+                    }
                 }
             }
         }
@@ -373,6 +454,7 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
             if (ServerClient.probeHealth(s)) {
                 syncChatFromServerQuietly()
                 fetchWeeklyReportQuietly()
+                fetchPayoffPlanQuietly()
             }
         }
     }
@@ -697,6 +779,15 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                                 investmentsArr = resp.optJSONArray("investments"),
                                 chatArr = resp.optJSONArray("chat_messages"),
                             )
+                            val planObj = resp.optJSONObject("payoff_plan")
+                            if (planObj != null) {
+                                db.savePayoffPlanJson(planObj.toString())
+                                parsePayoffPlan(planObj)?.let { _savedPayoffPlan.value = it }
+                            }
+                            val weeklyArr = resp.optJSONArray("weekly_reports")
+                            if (weeklyArr != null && weeklyArr.length() > 0) {
+                                parseWeeklyReport(weeklyArr.optJSONObject(0))?.let { _weeklyReport.value = it }
+                            }
                             val summary = resp.optJSONObject("summary")
                             val backedUp = summary?.optInt("backed_up_tx", 0) ?: 0
                             val plaidNew = summary?.optInt("plaid_added", 0) ?: 0
@@ -819,41 +910,76 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    fun savePayoffPlan(extraMonthly: Double, rent: Double, utilities: Double, strategy: String) {
+    fun savePayoffPlan(plan: SavedPayoffPlan) {
         val snap = _snapshot.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
             db.saveProfile(
                 snap.profile.copy(
-                    extraDebtPayment = extraMonthly,
-                    candidateRent = rent,
-                    utilitiesMonthly = utilities,
-                    debtStrategy = strategy,
+                    grossAnnual = if (plan.grossAnnual > 0.0) plan.grossAnnual else snap.profile.grossAnnual,
+                    extraDebtPayment = plan.extraMonthly,
+                    candidateRent = plan.estRent,
+                    utilitiesMonthly = plan.estUtilities,
+                    debtStrategy = plan.strategy,
                 )
             )
+            val reqBody = JSONObject().apply {
+                put("strategy", plan.strategy)
+                put("use_budget_model", true)
+                put("gross_annual", plan.grossAnnual)
+                put("extra_monthly", plan.extraMonthly)
+                put("monthly_debt_budget", plan.monthlyDebtBudget)
+                put("est_rent", plan.estRent)
+                put("est_utilities", plan.estUtilities)
+                put("est_food", plan.estFood)
+                put("est_other_living", plan.estOtherLiving)
+                put("est_savings", plan.estSavings)
+                put("est_invest", plan.estInvest)
+                put("lump_sum", plan.lumpSum)
+                put("years", plan.years)
+                put("expected_return_pct", plan.expectedReturnPct)
+                put("inflation_pct", plan.inflationPct)
+                put("real_dollars", plan.realDollars)
+                put("debt_free_date", plan.debtFreeDate)
+                put("cards_paid_date", plan.cardsPaidDate)
+                put("saved_at", plan.savedAt)
+                put(
+                    "custom_items",
+                    JSONArray().apply {
+                        plan.customItems.forEach { item ->
+                            put(JSONObject().put("name", item.name).put("amount", item.amount))
+                        }
+                    },
+                )
+            }
+            // Optimistically store locally first
+            db.savePayoffPlanJson(reqBody.toString())
+            _savedPayoffPlan.value = plan
+
             val s = db.getSettings()
             if (s.cdcServerUrl.isNotBlank()) {
                 runCatching {
-                    val body = JSONObject().apply {
-                        put("strategy", strategy)
-                        put("use_budget_model", true)
-                        put("extra_monthly", extraMonthly)
-                        put("est_rent", rent)
-                        put("est_utilities", utilities)
-                    }.toString()
-                    ServerClient.request(
+                    val res = ServerClient.request(
                         settings = s,
                         pathWithQuery = "/api/payoff-plan",
                         method = "POST",
-                        jsonBody = body,
+                        jsonBody = reqBody.toString(),
                         connectTimeoutMs = 6_000,
-                        readTimeoutMs = 10_000,
+                        readTimeoutMs = 15_000,
                     )
+                    if (res.isSuccess) {
+                        val respObj = JSONObject(res.body)
+                        val serverPlan = respObj.optJSONObject("payoff_plan")
+                        if (serverPlan != null) {
+                            db.savePayoffPlanJson(serverPlan.toString())
+                            parsePayoffPlan(serverPlan)?.let { _savedPayoffPlan.value = it }
+                        }
+                    }
                 }
             }
             val updated = db.buildSnapshot()
             _snapshot.value = updated
             _rentPreview.value = updated.rent
-            _message.value = "Payoff plan saved ($strategy • +$${extraMonthly.toInt()}/mo)!"
+            _message.value = "Payoff plan saved & synced (${plan.strategy.uppercase()} • Debt-Free ${plan.debtFreeDate})!"
         }
     }
 

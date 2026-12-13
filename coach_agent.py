@@ -612,6 +612,7 @@ def _exec_modify_app_data(db: FinanceDB, action: str, payload_json: str) -> Dict
                         changed_plan = True
                     if changed_plan:
                         db.update_settings({"payoff_plan_json": json.dumps(plan)})
+                        db.emit_cdc_event("payoff_plan", "UPDATE", "1", {"source": "agent_profile"})
                         synced_extras.append("Forecast payoff plan")
             except Exception:
                 pass
@@ -671,6 +672,7 @@ def _exec_modify_app_data(db: FinanceDB, action: str, payload_json: str) -> Dict
                 db.update_profile(prof_sync)
 
             db.update_settings({"payoff_plan_json": json.dumps(plan)})
+            db.emit_cdc_event("payoff_plan", "UPDATE", "1", {"source": "agent_plan"})
             return {"ok": True, "payoff_plan": plan}
         if act == "add_debt":
             res = db.add_debt(payload)

@@ -928,6 +928,27 @@ class BudgetPilotDbHelper(context: Context) :
         }
     }
 
+    fun getSavedPayoffPlanJson(): String {
+        readableDatabase.rawQuery(
+            "SELECT value FROM settings WHERE key = 'payoff_plan_json' LIMIT 1",
+            null,
+        ).use { c ->
+            return if (c.moveToFirst()) c.getString(0).orEmpty() else ""
+        }
+    }
+
+    fun savePayoffPlanJson(json: String) {
+        writableDatabase.insertWithOnConflict(
+            "settings",
+            null,
+            ContentValues().apply {
+                put("key", "payoff_plan_json")
+                put("value", json)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
     fun listPlaidItems(): List<PlaidItem> {
         val out = mutableListOf<PlaidItem>()
         readableDatabase.rawQuery(

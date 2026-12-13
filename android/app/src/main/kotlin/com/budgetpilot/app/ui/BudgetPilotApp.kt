@@ -102,6 +102,7 @@ fun BudgetPilotApp(
     val activeThreadId by viewModel.activeThreadId.collectAsState()
     val weeklyReport by viewModel.weeklyReport.collectAsState()
     val weeklyReportLoading by viewModel.weeklyReportLoading.collectAsState()
+    val savedPayoffPlan by viewModel.savedPayoffPlan.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
@@ -298,7 +299,8 @@ fun BudgetPilotApp(
                     )
                     2 -> ForecastScreen(
                         snap = current,
-                        onSavePlan = { extra, rent, util, strat -> viewModel.savePayoffPlan(extra, rent, util, strat) },
+                        savedPayoffPlan = savedPayoffPlan,
+                        onSavePlan = { plan -> viewModel.savePayoffPlan(plan) },
                         onAddDebt = { n, c, b, a, m -> viewModel.addDebt(n, c, b, a, m) },
                         onDeleteDebt = { viewModel.deleteDebt(it) },
                     )

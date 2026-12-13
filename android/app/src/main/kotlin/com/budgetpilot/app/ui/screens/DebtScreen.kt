@@ -119,7 +119,10 @@ fun DebtScreen(
             item {
                 ForecastSectionContent(
                     snap = snap,
-                    onSavePlan = onSavePayoffPlan,
+                    savedPayoffPlan = null,
+                    onSavePlan = { plan ->
+                        onSavePayoffPlan(plan.extraMonthly, plan.estRent, plan.estUtilities, plan.strategy)
+                    },
                 )
             }
             item { Spacer(Modifier.height(84.dp)) }

@@ -321,9 +321,30 @@
             if (typeof chat.agent_typing === "boolean") state.remoteAgentTyping = chat.agent_typing;
             rerenderAgentPreservingInput();
           } catch (_) {}
-        } else if (["transactions", "debts", "budgets", "investments", "weekly_reports"].includes(ev.table_name)) {
+        } else if (["transactions", "debts", "budgets", "investments", "weekly_reports", "payoff_plan", "profile"].includes(ev.table_name)) {
           try {
             state.snap = await api("/api/dashboard");
+            if (ev.table_name === "payoff_plan" && state.snap.payoff_plan) {
+              const sp = state.snap.payoff_plan;
+              state.forecastParams = {
+                ...state.forecastParams,
+                strategy: sp.strategy || state.forecastParams.strategy,
+                gross_annual: sp.gross_annual ?? state.forecastParams.gross_annual,
+                est_rent: sp.est_rent ?? state.forecastParams.est_rent,
+                est_utilities: sp.est_utilities ?? state.forecastParams.est_utilities,
+                est_food: sp.est_food ?? state.forecastParams.est_food,
+                est_other_living: sp.est_other_living ?? state.forecastParams.est_other_living,
+                est_savings: sp.est_savings ?? state.forecastParams.est_savings,
+                est_invest: sp.est_invest ?? state.forecastParams.est_invest,
+                custom_items: sp.custom_items || [],
+                lump_sum: sp.lump_sum ?? state.forecastParams.lump_sum,
+                years: sp.years ?? state.forecastParams.years,
+              };
+              if (state.view === "forecast") {
+                loadForecast();
+                return;
+              }
+            }
             if (state.view !== "agent") render();
           } catch (_) {}
         }

@@ -1322,6 +1322,19 @@ class FinanceDB:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def emit_cdc_event(
+        self,
+        table_name: str,
+        op: str = "UPDATE",
+        record_id: str = "1",
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO cdc_events (table_name, op, record_id, payload_json) VALUES (?, ?, ?, ?)",
+                (table_name, op, str(record_id), json.dumps(payload or {})),
+            )
+
     def list_cdc_events(self, since_seq: int = 0, limit: int = 100) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(

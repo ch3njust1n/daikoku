@@ -333,6 +333,33 @@ data class InvestmentAccount(
     val updatedAt: String = "",
 )
 
+data class CustomEstimateItem(
+    val name: String,
+    val amount: Double,
+)
+
+data class SavedPayoffPlan(
+    val strategy: String = "avalanche",
+    val grossAnnual: Double = 135000.0,
+    val extraMonthly: Double = 0.0,
+    val monthlyDebtBudget: Double = 0.0,
+    val estRent: Double = 2200.0,
+    val estUtilities: Double = 175.0,
+    val estFood: Double = 650.0,
+    val estOtherLiving: Double = 600.0,
+    val estSavings: Double = 400.0,
+    val estInvest: Double = 300.0,
+    val lumpSum: Double = 0.0,
+    val years: Int = 5,
+    val expectedReturnPct: Double = 8.0,
+    val inflationPct: Double = 3.0,
+    val realDollars: Boolean = true,
+    val customItems: List<CustomEstimateItem> = emptyList(),
+    val debtFreeDate: String = "",
+    val cardsPaidDate: String = "",
+    val savedAt: String = "",
+)
+
 data class DashboardSnapshot(
     val profile: UserProfile,
     val paycheck: PaycheckResult,

@@ -1,9 +1,12 @@
 package com.budgetpilot.app.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,8 +34,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -48,11 +53,15 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.budgetpilot.app.data.CustomEstimateItem
 import com.budgetpilot.app.data.DashboardSnapshot
+import com.budgetpilot.app.data.SavedPayoffPlan
+import com.budgetpilot.app.engine.FinanceEngine
 import com.budgetpilot.app.ui.theme.AlertRed
 import com.budgetpilot.app.ui.theme.BorderHairline
 import com.budgetpilot.app.ui.theme.BrandGreen
@@ -61,6 +70,8 @@ import com.budgetpilot.app.ui.theme.InkSecondary
 import com.budgetpilot.app.ui.theme.SurfaceTint
 import com.budgetpilot.app.ui.theme.SurfaceWhite
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
@@ -68,11 +79,13 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.round
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlin.random.Random
 
 private data class MobileForecastPoint(
     val month: Int,
+    val date: String,
     val gpNwMean: Double,
     val gpNwLo1: Double,
     val gpNwHi1: Double,
@@ -84,6 +97,13 @@ private data class MobileForecastPoint(
     val gpDebtHi2: Double,
     val invP50: Double,
     val debtP50: Double,
+)
+
+private data class MobileForecastEvent(
+    val month: Int,
+    val date: String,
+    val label: String,
+    val color: Color,
 )
 
 private data class MobileAccountPayoff(
@@ -126,6 +146,7 @@ private data class MobileForecastResult(
     val timeline: List<MobileForecastPoint>,
     val accounts: List<MobileAccountPayoff>,
     val optimization: MobileOptimization,
+    val events: List<MobileForecastEvent>,
     val cardsPaidDate: String,
     val debtFreeDate: String,
     val netWorthZeroDate: String,
@@ -174,6 +195,7 @@ private fun runMobileForecast(
     snap: DashboardSnapshot,
     years: Int,
     strategy: String,
+    grossAnnual: Double,
     estRent: Double,
     estFood: Double,
     estUtilities: Double,
@@ -188,7 +210,14 @@ private fun runMobileForecast(
 ): MobileForecastResult {
     val months = years * 12
     val trials = 160
-    val netPay = snap.paycheck.monthlyNetBudgetBase.takeIf { it > 0 } ?: 7182.0
+    val effectiveGross = grossAnnual.takeIf { it > 0.0 } ?: snap.profile.grossAnnual
+    val netPay = if (abs(effectiveGross - snap.profile.grossAnnual) > 1.0) {
+        FinanceEngine.calculatePaycheck(
+            snap.profile.copy(payType = "salary", grossAnnual = effectiveGross),
+        ).monthlyNetBudgetBase
+    } else {
+        snap.paycheck.monthlyNetBudgetBase
+    }.takeIf { it > 0.0 } ?: 7182.0
     val startInv = snap.investments.sumOf { max(0.0, it.balance) }
     val activeDebts = snap.debts.filter { it.balance > 0.01 }
     val totalDebt = activeDebts.sumOf { it.balance }
@@ -454,11 +483,12 @@ private fun runMobileForecast(
         val idx = ((p / 100.0) * (copy.size - 1)).toInt().coerceIn(0, copy.lastIndex)
         return copy[idx]
     }
-    fun medDate(list: List<Int>): String {
-        if (list.isEmpty()) return ">${years} yrs"
+    fun medMonth(list: List<Int>): Int? {
+        if (list.isEmpty()) return null
         val s = list.sorted()
-        return dateForMonth(s[s.size / 2])
+        return s[s.size / 2]
     }
+    fun medDate(list: List<Int>): String = medMonth(list)?.let { dateForMonth(it) } ?: ">${years} yrs"
 
     val nwMeans = DoubleArray(months + 1) { m -> meanOf(nwSamples[m]) }
     val nwStds = DoubleArray(months + 1) { m -> stdOf(nwSamples[m], nwMeans[m]) }
@@ -471,6 +501,7 @@ private fun runMobileForecast(
     val tl = (0..months).map { m ->
         MobileForecastPoint(
             month = m,
+            date = dateForMonth(m),
             gpNwMean = gpNw[m].mean,
             gpNwLo1 = gpNw[m].lo1,
             gpNwHi1 = gpNw[m].hi1,
@@ -485,6 +516,29 @@ private fun runMobileForecast(
         )
     }
 
+    val events = mutableListOf<MobileForecastEvent>()
+    acctPayoffs.forEach { a ->
+        val pm = a.paidOffMonth
+        if (pm != null && pm in 1..months) {
+            val isCard = a.category.equals("Credit Card", ignoreCase = true)
+            events += MobileForecastEvent(
+                month = pm,
+                date = dateForMonth(pm),
+                label = "${a.name} paid off",
+                color = if (isCard) Color(0xFF6B8AFF) else Color(0xFFA78BFA),
+            )
+        }
+    }
+    medMonth(nwZeroMs)?.takeIf { it in 1..months }?.let { m ->
+        events += MobileForecastEvent(m, dateForMonth(m), "Net Worth > $0", Color(0xFFFBBF24))
+    }
+    medMonth(debtFreeMs)?.takeIf { it in 1..months }?.let { m ->
+        events += MobileForecastEvent(m, dateForMonth(m), "100% Debt-Free", Color(0xFF34D399))
+    }
+    medMonth(nw100kMs)?.takeIf { it in 1..months }?.let { m ->
+        events += MobileForecastEvent(m, dateForMonth(m), "Net Worth $100k", Color(0xFF34D399))
+    }
+
     return MobileForecastResult(
         years = years,
         monthlyNetPay = netPay,
@@ -495,6 +549,7 @@ private fun runMobileForecast(
         timeline = tl,
         accounts = acctPayoffs,
         optimization = optimization,
+        events = events.sortedBy { it.month },
         cardsPaidDate = medDate(cardsMs),
         debtFreeDate = medDate(debtFreeMs),
         netWorthZeroDate = medDate(nwZeroMs),
@@ -505,7 +560,8 @@ private fun runMobileForecast(
 @Composable
 fun ForecastScreen(
     snap: DashboardSnapshot,
-    onSavePlan: (extraMonthly: Double, rent: Double, utilities: Double, strategy: String) -> Unit,
+    savedPayoffPlan: SavedPayoffPlan? = null,
+    onSavePlan: (SavedPayoffPlan) -> Unit,
     onAddDebt: (String, String, Double, Double, Double) -> Unit,
     onDeleteDebt: (Long) -> Unit,
 ) {
@@ -519,6 +575,7 @@ fun ForecastScreen(
         item {
             ForecastSectionContent(
                 snap = snap,
+                savedPayoffPlan = savedPayoffPlan,
                 onSavePlan = onSavePlan,
                 onAddDebt = onAddDebt,
                 onDeleteDebt = onDeleteDebt,
@@ -531,30 +588,80 @@ fun ForecastScreen(
 @Composable
 fun ForecastSectionContent(
     snap: DashboardSnapshot,
-    onSavePlan: (extraMonthly: Double, rent: Double, utilities: Double, strategy: String) -> Unit,
+    savedPayoffPlan: SavedPayoffPlan? = null,
+    onSavePlan: (SavedPayoffPlan) -> Unit,
     onAddDebt: ((String, String, Double, Double, Double) -> Unit)? = null,
     onDeleteDebt: ((Long) -> Unit)? = null,
 ) {
-    var years by remember { mutableIntStateOf(5) }
+    var years by remember { mutableIntStateOf(savedPayoffPlan?.years ?: 5) }
     var chartMode by remember { mutableStateOf("debt_gp") } // "debt_gp" | "nw_gp"
-    var strategy by remember(snap.profile.debtStrategy) {
-        mutableStateOf(if (snap.profile.debtStrategy == "snowball") "snowball" else "avalanche")
+    var strategy by remember {
+        mutableStateOf(
+            when ((savedPayoffPlan?.strategy ?: snap.profile.debtStrategy).lowercase()) {
+                "snowball" -> "snowball"
+                else -> "avalanche"
+            },
+        )
     }
-    var realDollars by remember { mutableStateOf(true) }
+    var realDollars by remember { mutableStateOf(savedPayoffPlan?.realDollars ?: true) }
 
-    var estRent by remember(snap.profile.candidateRent) { mutableFloatStateOf(snap.profile.candidateRent.toFloat().coerceIn(0f, 4500f)) }
-    var estFood by remember { mutableFloatStateOf(650f) }
-    var estUtilities by remember(snap.profile.utilitiesMonthly) { mutableFloatStateOf(snap.profile.utilitiesMonthly.toFloat().coerceIn(0f, 600f)) }
-    var estOther by remember { mutableFloatStateOf(600f) }
-    var estSavings by remember { mutableFloatStateOf(400f) }
-    var estInvest by remember { mutableFloatStateOf(300f) }
-    var lumpSum by remember { mutableFloatStateOf(0f) }
-    var expectedReturn by remember { mutableFloatStateOf(8f) }
-    var inflationPct by remember(snap.profile.annualInflationPct) { mutableFloatStateOf(snap.profile.annualInflationPct.toFloat().coerceIn(1f, 6f)) }
+    val initGross = (savedPayoffPlan?.grossAnnual?.takeIf { it > 0.0 } ?: snap.profile.grossAnnual.takeIf { it > 0.0 } ?: 135000.0)
+        .toFloat().coerceIn(50000f, 400000f)
+    var grossAnnual by remember { mutableFloatStateOf(initGross) }
+    var estRent by remember {
+        mutableFloatStateOf((savedPayoffPlan?.estRent ?: snap.profile.candidateRent).toFloat().coerceIn(0f, 4500f))
+    }
+    var estFood by remember {
+        mutableFloatStateOf((savedPayoffPlan?.estFood ?: 650.0).toFloat().coerceIn(0f, 2000f))
+    }
+    var estUtilities by remember {
+        mutableFloatStateOf((savedPayoffPlan?.estUtilities ?: snap.profile.utilitiesMonthly).toFloat().coerceIn(0f, 600f))
+    }
+    var estOther by remember {
+        mutableFloatStateOf((savedPayoffPlan?.estOtherLiving ?: 600.0).toFloat().coerceIn(0f, 2000f))
+    }
+    var estSavings by remember {
+        mutableFloatStateOf((savedPayoffPlan?.estSavings ?: 400.0).toFloat().coerceIn(0f, 2500f))
+    }
+    var estInvest by remember {
+        mutableFloatStateOf((savedPayoffPlan?.estInvest ?: 300.0).toFloat().coerceIn(0f, 2500f))
+    }
+    var lumpSum by remember {
+        mutableFloatStateOf((savedPayoffPlan?.lumpSum ?: 0.0).toFloat().coerceIn(0f, 15000f))
+    }
+    var expectedReturn by remember {
+        mutableFloatStateOf((savedPayoffPlan?.expectedReturnPct ?: 8.0).toFloat().coerceIn(3f, 14f))
+    }
+    var inflationPct by remember {
+        mutableFloatStateOf((savedPayoffPlan?.inflationPct ?: snap.profile.annualInflationPct).toFloat().coerceIn(1f, 6f))
+    }
 
-    var customItems by remember { mutableStateOf(listOf<Pair<String, Double>>()) }
+    var customItems by remember {
+        mutableStateOf<List<Pair<String, Double>>>(
+            savedPayoffPlan?.customItems?.map { it.name to it.amount } ?: emptyList(),
+        )
+    }
     var customName by remember { mutableStateOf("") }
     var customAmt by remember { mutableStateOf("") }
+
+    // Live-hydrate sliders & custom items whenever a synced SavedPayoffPlan arrives from Desktop or Agent
+    LaunchedEffect(savedPayoffPlan) {
+        val sp = savedPayoffPlan ?: return@LaunchedEffect
+        years = sp.years.coerceIn(3, 10)
+        strategy = if (sp.strategy.equals("snowball", ignoreCase = true)) "snowball" else "avalanche"
+        realDollars = sp.realDollars
+        if (sp.grossAnnual > 0.0) grossAnnual = sp.grossAnnual.toFloat().coerceIn(50000f, 400000f)
+        estRent = sp.estRent.toFloat().coerceIn(0f, 4500f)
+        estFood = sp.estFood.toFloat().coerceIn(0f, 2000f)
+        estUtilities = sp.estUtilities.toFloat().coerceIn(0f, 600f)
+        estOther = sp.estOtherLiving.toFloat().coerceIn(0f, 2000f)
+        estSavings = sp.estSavings.toFloat().coerceIn(0f, 2500f)
+        estInvest = sp.estInvest.toFloat().coerceIn(0f, 2500f)
+        lumpSum = sp.lumpSum.toFloat().coerceIn(0f, 15000f)
+        expectedReturn = sp.expectedReturnPct.toFloat().coerceIn(3f, 14f)
+        inflationPct = sp.inflationPct.toFloat().coerceIn(1f, 6f)
+        customItems = sp.customItems.map { it.name to it.amount }
+    }
 
     // Collapsible manual debt add form inside unified Payoff Schedule
     var showAddDebt by remember { mutableStateOf(false) }
@@ -567,7 +674,7 @@ fun ForecastSectionContent(
     val customTotal = customItems.sumOf { it.second }
 
     val fc = remember(
-        snap.debts, snap.investments, years, strategy,
+        snap.debts, snap.investments, snap.profile, years, strategy, grossAnnual,
         estRent, estFood, estUtilities, estOther, estSavings, estInvest,
         customTotal, lumpSum, expectedReturn, inflationPct, realDollars,
     ) {
@@ -575,6 +682,7 @@ fun ForecastSectionContent(
             snap = snap,
             years = years,
             strategy = strategy,
+            grossAnnual = grossAnnual.toDouble(),
             estRent = estRent.toDouble(),
             estFood = estFood.toDouble(),
             estUtilities = estUtilities.toDouble(),
@@ -596,6 +704,43 @@ fun ForecastSectionContent(
     val activeOutcome = if (strategy == "snowball") opt.snowball else opt.avalanche
 
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        // Synced Saved Payoff Plan banner (matches Desktop)
+        if (savedPayoffPlan != null) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xFF0E231D),
+                border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StatusPill("Saved Payoff Plan", positive = true)
+                        if (savedPayoffPlan.savedAt.isNotBlank()) {
+                            Text(
+                                "Saved ${savedPayoffPlan.savedAt}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = InkSecondary,
+                            )
+                        }
+                    }
+                    val debtBudg = if (savedPayoffPlan.monthlyDebtBudget > 0.0) savedPayoffPlan.monthlyDebtBudget else fc.monthlyDebtBudget
+                    val dfDate = savedPayoffPlan.debtFreeDate.ifBlank { fc.debtFreeDate }
+                    Text(
+                        "${savedPayoffPlan.strategy.uppercase()} • Debt Budget ${fmtMoney(debtBudg)}/mo → Debt-Free $dfDate",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = InkPrimary,
+                    )
+                }
+            }
+        }
         // Horizon Pills (3Y | 5Y | 10Y)
         Row(
             modifier = Modifier
@@ -718,7 +863,7 @@ fun ForecastSectionContent(
             }
 
             Spacer(Modifier.height(14.dp))
-            GpForecastCanvas(fc.timeline, isDebtMode = isDebtMode)
+            GpForecastCanvas(fc.timeline, events = fc.events, isDebtMode = isDebtMode)
             Spacer(Modifier.height(12.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Column {
@@ -938,10 +1083,18 @@ fun ForecastSectionContent(
             }
 
             Spacer(Modifier.height(12.dp))
+            EstimateSliderRow(
+                label = "Base Salary / Year",
+                value = grossAnnual,
+                range = 50000f..400000f,
+                step = 2500f,
+                suffix = "/yr",
+                valueColor = Color(0xFF34D399),
+            ) { grossAnnual = it }
             EstimateSliderRow("Rent / Housing", estRent, 0f..4500f, 50f) { estRent = it }
             EstimateSliderRow("Food & Groceries", estFood, 0f..2000f, 25f) { estFood = it }
             EstimateSliderRow("Utilities & Bills", estUtilities, 0f..600f, 25f) { estUtilities = it }
-            EstimateSliderRow("Other Living / Fun", estOther, 0f..2000f, 50f) { estOther = it }
+            EstimateSliderRow("Other Living", estOther, 0f..2000f, 50f) { estOther = it }
             EstimateSliderRow("Cash Savings (4% HYSA)", estSavings, 0f..2500f, 50f) { estSavings = it }
             EstimateSliderRow("Monthly Investing", estInvest, 0f..2500f, 50f) { estInvest = it }
             EstimateSliderRow("One-Time Lump Sum", lumpSum, 0f..15000f, 500f, suffix = "") { lumpSum = it }
@@ -993,7 +1146,32 @@ fun ForecastSectionContent(
             }
             Spacer(Modifier.height(10.dp))
             Button(
-                onClick = { onSavePlan(fc.extraDebtMonthly, estRent.toDouble(), estUtilities.toDouble(), strategy) },
+                onClick = {
+                    val savedNow = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+                    onSavePlan(
+                        SavedPayoffPlan(
+                            strategy = strategy,
+                            grossAnnual = grossAnnual.toDouble(),
+                            extraMonthly = fc.extraDebtMonthly,
+                            monthlyDebtBudget = fc.monthlyDebtBudget,
+                            estRent = estRent.toDouble(),
+                            estUtilities = estUtilities.toDouble(),
+                            estFood = estFood.toDouble(),
+                            estOtherLiving = estOther.toDouble(),
+                            estSavings = estSavings.toDouble(),
+                            estInvest = estInvest.toDouble(),
+                            lumpSum = lumpSum.toDouble(),
+                            years = years,
+                            expectedReturnPct = expectedReturn.toDouble(),
+                            inflationPct = inflationPct.toDouble(),
+                            realDollars = realDollars,
+                            customItems = customItems.map { CustomEstimateItem(it.first, it.second) },
+                            debtFreeDate = fc.debtFreeDate,
+                            cardsPaidDate = fc.cardsPaidDate,
+                            savedAt = savedNow,
+                        ),
+                    )
+                },
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("Save as My Payoff Plan", maxLines = 1)
@@ -1009,12 +1187,13 @@ private fun EstimateSliderRow(
     range: ClosedFloatingPointRange<Float>,
     step: Float,
     suffix: String = "/mo",
+    valueColor: Color = InkPrimary,
     onChanged: (Float) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, style = MaterialTheme.typography.bodySmall, color = InkSecondary)
-            Text("${fmtMoney(value.toDouble())}$suffix", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = InkPrimary)
+            Text("${fmtMoney(value.toDouble())}$suffix", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = valueColor)
         }
         Slider(
             value = value,
@@ -1032,28 +1211,131 @@ private fun shortK(v: Double): String {
 }
 
 @Composable
-private fun GpForecastCanvas(tl: List<MobileForecastPoint>, isDebtMode: Boolean) {
+private fun GpForecastCanvas(
+    tl: List<MobileForecastPoint>,
+    events: List<MobileForecastEvent>,
+    isDebtMode: Boolean,
+) {
     if (tl.size < 2) return
     val mainColor = if (isDebtMode) AlertRed else BrandGreen
 
     val minY = if (isDebtMode) 0.0 else min(0.0, tl.minOf { it.gpNwLo2 })
     val maxY = if (isDebtMode) max(1000.0, tl.maxOf { it.gpDebtHi2 }) else max(1000.0, max(tl.maxOf { it.gpNwHi2 }, tl.maxOf { it.invP50 }))
     val spanY = (maxY - minY).coerceAtLeast(1000.0)
-    val maxM = max(1, tl.last().month).toFloat()
+    val maxM = max(1, tl.last().month)
+    val maxMF = maxM.toFloat()
+
+    val eventsByMonth = remember(events) { events.groupBy { it.month } }
+    var scrubMonth by remember(tl.size, isDebtMode) { mutableStateOf<Int?>(null) }
 
     Column {
+        // Live scrub readout card when user touches/drags on the GP plot
+        val activePt = scrubMonth?.let { m -> tl.getOrNull(m.coerceIn(0, tl.lastIndex)) }
+        if (activePt != null) {
+            val activeEvents = eventsByMonth[activePt.month].orEmpty()
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = Color(0xFF0E1117),
+                border = BorderStroke(1.dp, BorderHairline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "${activePt.date} • Month ${activePt.month}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = InkPrimary,
+                        )
+                        Text(
+                            "Tap to clear",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = InkSecondary,
+                            modifier = Modifier.clickable { scrubMonth = null },
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            "Debt: ${fmtMoney(activePt.gpDebtMean)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AlertRed,
+                        )
+                        Text(
+                            "Net Worth: ${fmtMoney(activePt.gpNwMean)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (activePt.gpNwMean >= 0) Color(0xFF34D399) else InkPrimary,
+                        )
+                    }
+                    if (activeEvents.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            activeEvents.forEach { ev ->
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Box(Modifier.size(7.dp).clip(CircleShape).background(ev.color))
+                                    Text(
+                                        ev.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = ev.color,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Box {
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(185.dp)
+                    .height(195.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .background(SurfaceTint)
+                    .pointerInput(tl.size) {
+                        detectTapGestures { offset ->
+                            val padPx = 14.dp.toPx()
+                            val usableW = (size.width - padPx * 2f).coerceAtLeast(1f)
+                            val frac = ((offset.x - padPx) / usableW).coerceIn(0f, 1f)
+                            scrubMonth = (frac * maxMF).roundToInt().coerceIn(0, maxM)
+                        }
+                    }
+                    .pointerInput(tl.size) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { offset ->
+                                val padPx = 14.dp.toPx()
+                                val usableW = (size.width - padPx * 2f).coerceAtLeast(1f)
+                                val frac = ((offset.x - padPx) / usableW).coerceIn(0f, 1f)
+                                scrubMonth = (frac * maxMF).roundToInt().coerceIn(0, maxM)
+                            },
+                            onHorizontalDrag = { change, _ ->
+                                change.consume()
+                                val padPx = 14.dp.toPx()
+                                val usableW = (size.width - padPx * 2f).coerceAtLeast(1f)
+                                val frac = ((change.position.x - padPx) / usableW).coerceIn(0f, 1f)
+                                scrubMonth = (frac * maxMF).roundToInt().coerceIn(0, maxM)
+                            },
+                        )
+                    }
                     .padding(14.dp),
             ) {
                 val w = size.width
                 val h = size.height
-                fun xOf(m: Int) = (m / maxM) * w
+                fun xOf(m: Int) = (m / maxMF) * w
                 fun yOf(v: Double) = h - (((v - minY) / spanY).toFloat().coerceIn(0f, 1f)) * h
 
                 // Subtle horizontal grid lines
@@ -1122,6 +1404,48 @@ private fun GpForecastCanvas(tl: List<MobileForecastPoint>, isDebtMode: Boolean)
                     drawCurve({ it.invP50 }, Color(0xFF34D399).copy(alpha = 0.75f), 3.5f, dashed = true)
                     drawCurve({ it.gpNwMean }, mainColor, 6f)
                 }
+
+                // Default payoff & milestone event markers directly on the GP curve (matching Desktop)
+                eventsByMonth.forEach { (month, evList) ->
+                    val pt = tl.getOrNull(month) ?: return@forEach
+                    val cx = xOf(month)
+                    val cy = yOf(if (isDebtMode) pt.gpDebtMean else pt.gpNwMean)
+                    val markerColor = evList.last().color
+                    val isSelected = scrubMonth == month
+                    drawCircle(
+                        color = Color(0xFF0E1117),
+                        radius = if (isSelected) 13f else 9.5f,
+                        center = Offset(cx, cy),
+                    )
+                    drawCircle(
+                        color = markerColor,
+                        radius = if (isSelected) 9f else 6.2f,
+                        center = Offset(cx, cy),
+                    )
+                }
+
+                // Vertical dashed scrub crosshair + focus dot
+                activePt?.let { pt ->
+                    val sx = xOf(pt.month)
+                    val sy = yOf(if (isDebtMode) pt.gpDebtMean else pt.gpNwMean)
+                    drawLine(
+                        color = InkPrimary.copy(alpha = 0.45f),
+                        start = Offset(sx, 0f),
+                        end = Offset(sx, h),
+                        strokeWidth = 2f,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f),
+                    )
+                    drawCircle(
+                        color = Color(0xFF0E1117),
+                        radius = 12f,
+                        center = Offset(sx, sy),
+                    )
+                    drawCircle(
+                        color = mainColor,
+                        radius = 8f,
+                        center = Offset(sx, sy),
+                    )
+                }
             }
             // Top-left & bottom-left subtle scale indicators
             Text(
@@ -1146,10 +1470,10 @@ private fun GpForecastCanvas(tl: List<MobileForecastPoint>, isDebtMode: Boolean)
             Text("Yr $totalYrs", style = MaterialTheme.typography.labelSmall, color = InkSecondary)
         }
         Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             FanLegend("GP Mean μ(t)", mainColor)
-            FanLegend("±1σ / ±2σ GP Band", mainColor.copy(alpha = 0.45f))
-            if (!isDebtMode) FanLegend("Investments", Color(0xFF34D399))
+            FanLegend("±1σ/±2σ", mainColor.copy(alpha = 0.45f))
+            FanLegend("Events", Color(0xFF34D399))
         }
     }
 }

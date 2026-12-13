@@ -922,6 +922,16 @@ def make_handler(db: FinanceDB, server_port: int):
                 reports = db.list_weekly_reports(limit=12)
                 return self._send_json({"reports": reports, "latest": reports[0] if reports else None})
 
+            if path == "/api/payoff-plan":
+                raw_plan = (db.get_settings().get("payoff_plan_json") or "").strip()
+                parsed_plan = None
+                if raw_plan:
+                    try:
+                        parsed_plan = json.loads(raw_plan)
+                    except Exception:
+                        parsed_plan = None
+                return self._send_json({"payoff_plan": parsed_plan})
+
             m_att = re.match(r"^/api/attachments/([a-f0-9]{32}(?:\.[a-z0-9]{1,8})?)$", path)
             if m_att:
                 att_id = m_att.group(1)
@@ -1316,6 +1326,16 @@ def make_handler(db: FinanceDB, server_port: int):
                         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
                     }
                     db.update_settings({"payoff_plan_json": json.dumps(plan)})
+                    db.emit_cdc_event(
+                        "payoff_plan",
+                        "UPDATE",
+                        "1",
+                        {
+                            "strategy": strategy,
+                            "debt_free_date": plan["debt_free_date"],
+                            "saved_at": plan["saved_at"],
+                        },
+                    )
                     return self._send_json({"ok": True, "payoff_plan": plan, "forecast": fc, "snapshot": build_full_snapshot(db, server_port)})
 
                 if path == "/api/summaries/generate":
@@ -1615,6 +1635,13 @@ def make_handler(db: FinanceDB, server_port: int):
                     recent_tx = [
                         t for t in db.list_transactions(limit=500) if str(t.get("date", "")) >= cutoff
                     ]
+                    raw_plan = (db.get_settings().get("payoff_plan_json") or "").strip()
+                    synced_plan = None
+                    if raw_plan:
+                        try:
+                            synced_plan = json.loads(raw_plan)
+                        except Exception:
+                            synced_plan = None
                     return self._send_json(
                         {
                             "ok": True,
@@ -1626,6 +1653,7 @@ def make_handler(db: FinanceDB, server_port: int):
                             "transactions": recent_tx,
                             "chat_messages": db.list_chat_messages(limit=80),
                             "weekly_reports": db.list_weekly_reports(limit=12),
+                            "payoff_plan": synced_plan,
                             "summary": {
                                 "backed_up_tx": backed_up_tx,
                                 "backed_up_debts": backed_up_debts,
