@@ -17,6 +17,8 @@ import com.budgetpilot.app.data.ChatThread
 import com.budgetpilot.app.data.CustomEstimateItem
 import com.budgetpilot.app.data.DashboardSnapshot
 import com.budgetpilot.app.data.DebtAccount
+import com.budgetpilot.app.data.OtaReleaseInfo
+import com.budgetpilot.app.data.OtaUpdater
 import com.budgetpilot.app.data.PlaidClient
 import com.budgetpilot.app.data.RentAffordabilityResult
 import com.budgetpilot.app.data.SavedPayoffPlan
@@ -90,6 +92,12 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
     private val _savedPayoffPlan = MutableStateFlow<SavedPayoffPlan?>(null)
     val savedPayoffPlan: StateFlow<SavedPayoffPlan?> = _savedPayoffPlan.asStateFlow()
 
+    private val _otaRelease = MutableStateFlow<OtaReleaseInfo?>(null)
+    val otaRelease: StateFlow<OtaReleaseInfo?> = _otaRelease.asStateFlow()
+
+    private val _otaDownloadProgress = MutableStateFlow<Float?>(null)
+    val otaDownloadProgress: StateFlow<Float?> = _otaDownloadProgress.asStateFlow()
+
     val cdcStatus: StateFlow<String> = CdcSyncService.status
     val cdcStatusDetail: StateFlow<String> = CdcSyncService.statusDetail
     val remoteAgentTyping: StateFlow<Boolean> = CdcSyncService.remoteAgentTyping
@@ -100,6 +108,7 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
         syncChatFromServerQuietly()
         fetchWeeklyReportQuietly()
         fetchPayoffPlanQuietly()
+        checkForOtaUpdate(userInitiated = false)
         viewModelScope.launch {
             CdcSyncService.lastEventTick.collect { seq ->
                 if (seq > 0L) {
@@ -107,7 +116,67 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                     syncChatFromServerQuietly()
                     fetchWeeklyReportQuietly()
                     fetchPayoffPlanQuietly()
+                    checkForOtaUpdate(userInitiated = false)
                 }
+            }
+        }
+    }
+
+    fun checkForOtaUpdate(userInitiated: Boolean = true) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = db.getSettings()
+            if (s.cdcServerUrl.isBlank()) {
+                if (userInitiated) _message.value = "Server URL not configured."
+                return@launch
+            }
+            try {
+                val info = OtaUpdater.checkLatest(s)
+                if (info != null) {
+                    _otaRelease.value = info
+                    if (userInitiated) {
+                        _message.value = when {
+                            info.isUpdateAvailable -> "Update v${info.versionName} (build ${info.versionCode}) is ready!"
+                            info.available -> "You're up to date (v${OtaUpdater.installedVersionName}, build ${OtaUpdater.installedVersionCode})."
+                            else -> "No OTA release published on server yet."
+                        }
+                    }
+                } else if (userInitiated) {
+                    _message.value = "Could not check for updates — verify server connection."
+                }
+            } catch (e: Exception) {
+                if (userInitiated) _message.value = "Update check failed: ${e.message}"
+            }
+        }
+    }
+
+    fun downloadAndInstallOtaUpdate() {
+        if (_otaDownloadProgress.value != null) return
+        val app = getApplication<Application>()
+        if (OtaUpdater.needsInstallPermission(app)) {
+            _message.value = "Enable 'Allow from this source' for Daikoku, then tap Install again."
+            OtaUpdater.openInstallPermissionSettings(app)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = db.getSettings()
+            try {
+                _otaDownloadProgress.value = 0.01f
+                val info = _otaRelease.value?.takeIf { it.available } ?: OtaUpdater.checkLatest(s)
+                if (info == null || !info.available) {
+                    _message.value = "No OTA APK available on server."
+                    return@launch
+                }
+                _otaRelease.value = info
+                val apkFile = OtaUpdater.downloadAndVerify(app, s, info) { p ->
+                    _otaDownloadProgress.value = p
+                }
+                viewModelScope.launch(Dispatchers.Main) {
+                    OtaUpdater.launchApkInstaller(app, apkFile)
+                }
+            } catch (e: Exception) {
+                _message.value = "OTA download failed: ${e.message}"
+            } finally {
+                _otaDownloadProgress.value = null
             }
         }
     }
@@ -457,6 +526,7 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                 syncChatFromServerQuietly()
                 fetchWeeklyReportQuietly()
                 fetchPayoffPlanQuietly()
+                checkForOtaUpdate(userInitiated = false)
             }
         }
     }

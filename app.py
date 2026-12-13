@@ -57,6 +57,25 @@ from weekly_reports import generate_weekly_spending_report
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 ATTACHMENTS_DIR = os.path.join(BASE_DIR, "attachments")
+OTA_DIR = os.path.join(BASE_DIR, "ota")
+
+
+def _read_ota_metadata() -> Optional[Dict[str, Any]]:
+    meta_path = os.path.join(OTA_DIR, "latest.json")
+    apk_path = os.path.join(OTA_DIR, "daikoku-latest.apk")
+    if not os.path.isfile(meta_path) or not os.path.isfile(apk_path):
+        return None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+        if not isinstance(meta, dict):
+            return None
+        meta["size_bytes"] = os.path.getsize(apk_path)
+        meta["download_path"] = "/api/ota/apk"
+        meta["available"] = True
+        return meta
+    except Exception:
+        return None
 
 
 def _save_chat_attachments(raw_list: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -932,6 +951,38 @@ def make_handler(db: FinanceDB, server_port: int):
                         parsed_plan = None
                 return self._send_json({"payoff_plan": parsed_plan})
 
+            if path == "/api/ota/latest":
+                meta = _read_ota_metadata()
+                if not meta:
+                    return self._send_json({"available": False})
+                return self._send_json(meta)
+
+            if path == "/api/ota/apk":
+                meta = _read_ota_metadata()
+                apk_path = os.path.join(OTA_DIR, "daikoku-latest.apk")
+                if not meta or not os.path.isfile(apk_path):
+                    return self._send_json({"error": "No OTA APK published yet"}, status=404)
+                size_bytes = os.path.getsize(apk_path)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.android.package-archive")
+                self.send_header("Content-Length", str(size_bytes))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Disposition", 'attachment; filename="daikoku-latest.apk"')
+                if meta.get("sha256"):
+                    self.send_header("X-Content-SHA256", str(meta["sha256"]))
+                self._send_security_and_cors_headers()
+                self.end_headers()
+                with open(apk_path, "rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        try:
+                            self.wfile.write(chunk)
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            return
+                return
+
             m_att = re.match(r"^/api/attachments/([a-f0-9]{32}(?:\.[a-z0-9]{1,8})?)$", path)
             if m_att:
                 att_id = m_att.group(1)
@@ -1670,6 +1721,23 @@ def make_handler(db: FinanceDB, server_port: int):
                             },
                         }
                     )
+
+                if path == "/api/ota/notify":
+                    meta = _read_ota_metadata()
+                    if not meta:
+                        return self._send_json({"error": "No OTA APK published yet"}, status=404)
+                    db.emit_cdc_event(
+                        "ota_release",
+                        "UPDATE",
+                        str(meta.get("version_code") or "1"),
+                        {
+                            "version_code": meta.get("version_code"),
+                            "version_name": meta.get("version_name"),
+                            "release_notes": meta.get("release_notes", ""),
+                            "built_at": meta.get("built_at", ""),
+                        },
+                    )
+                    return self._send_json({"ok": True, "ota": meta})
 
                 if path == "/api/data/reset-demo":
                     db.reset_to_demo()

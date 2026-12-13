@@ -1376,7 +1376,10 @@ private fun GpForecastCanvas(
     val maxMF = maxM.toFloat()
 
     val eventsByMonth = remember(events) { events.groupBy { it.month } }
-    var scrubMonth by remember(tl.size, isDebtMode) { mutableStateOf<Int?>(null) }
+    var scrubMonth by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(maxM) {
+        scrubMonth = scrubMonth?.coerceIn(0, maxM)
+    }
 
     Column {
         // Fixed-height scrub readout slot — never expands or shifts layout while scrubbing
@@ -1496,7 +1499,7 @@ private fun GpForecastCanvas(
                     .height(195.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .background(SurfaceTint)
-                    .pointerInput(tl.size) {
+                    .pointerInput(maxM, isDebtMode) {
                         detectTapGestures { offset ->
                             val padPx = 14.dp.toPx()
                             val usableW = (size.width - padPx * 2f).coerceAtLeast(1f)
@@ -1504,7 +1507,7 @@ private fun GpForecastCanvas(
                             scrubMonth = (frac * maxMF).roundToInt().coerceIn(0, maxM)
                         }
                     }
-                    .pointerInput(tl.size) {
+                    .pointerInput(maxM, isDebtMode) {
                         detectHorizontalDragGestures(
                             onDragStart = { offset ->
                                 val padPx = 14.dp.toPx()

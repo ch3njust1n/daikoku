@@ -1,8 +1,19 @@
+import java.util.Properties
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
   alias(libs.plugins.kotlin.serialization)
 }
+
+val versionPropsFile = file("version.properties")
+val versionProps = Properties().apply {
+  if (versionPropsFile.exists()) {
+    versionPropsFile.inputStream().use { load(it) }
+  }
+}
+val appVersionCode = versionProps.getProperty("versionCode")?.trim()?.toIntOrNull() ?: 2
+val appVersionName = versionProps.getProperty("versionName")?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0.2"
 
 android {
   namespace = "com.budgetpilot.app"
@@ -11,8 +22,8 @@ android {
     applicationId = "com.budgetpilot.app"
     minSdk = 26
     targetSdk = 37
-    versionCode = 1
-    versionName = "1.0.0"
+    versionCode = appVersionCode
+    versionName = appVersionName
   }
 
   buildTypes {
@@ -28,7 +39,7 @@ android {
   buildFeatures {
     compose = true
     aidl = false
-    buildConfig = false
+    buildConfig = true
     shaders = false
   }
 

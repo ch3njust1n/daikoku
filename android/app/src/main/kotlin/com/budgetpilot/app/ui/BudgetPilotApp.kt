@@ -20,15 +20,19 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.Analytics
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -54,6 +58,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.budgetpilot.app.ui.screens.CoachScreen
 import com.budgetpilot.app.ui.screens.ForecastScreen
@@ -103,9 +108,12 @@ fun BudgetPilotApp(
     val weeklyReport by viewModel.weeklyReport.collectAsState()
     val weeklyReportLoading by viewModel.weeklyReportLoading.collectAsState()
     val savedPayoffPlan by viewModel.savedPayoffPlan.collectAsState()
+    val otaRelease by viewModel.otaRelease.collectAsState()
+    val otaDownloadProgress by viewModel.otaDownloadProgress.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
+    var dismissedOtaCode by remember { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(message) {
@@ -263,6 +271,10 @@ fun BudgetPilotApp(
                     isBusy = isBusy,
                     notifListenerGranted = notifListenerGranted,
                     postNotifGranted = postNotifGranted,
+                    otaRelease = otaRelease,
+                    otaDownloadProgress = otaDownloadProgress,
+                    onCheckOtaUpdate = { viewModel.checkForOtaUpdate(userInitiated = true) },
+                    onInstallOtaUpdate = { viewModel.downloadAndInstallOtaUpdate() },
                     onSaveSettings = { viewModel.saveSettings(it) },
                     onFetchLiveModels = { viewModel.fetchLiveModels(it) },
                     onStartPlaidLink = { s, itemType -> viewModel.startPlaidHostedLink(s, itemType, onOpenUrl) },
@@ -279,54 +291,134 @@ fun BudgetPilotApp(
                     onClearAllData = { viewModel.clearAllData() },
                 )
             } else {
-                when (selectedTab) {
-                    0 -> OverviewScreen(
-                        snap = current,
-                        savedPayoffPlan = savedPayoffPlan,
-                        isBusy = isBusy,
-                        onGenerateSummary = { viewModel.generateDailySummary(pushNotification = false) },
-                        onSpeakText = onSpeak,
-                        onOpenSettings = { showSettings = true },
-                        onJumpToTab = { selectedTab = it },
-                    )
-                    1 -> SpendingScreen(
-                        snap = current,
-                        weeklyReport = weeklyReport,
-                        weeklyReportLoading = weeklyReportLoading,
-                        onRefreshWeeklyReport = { viewModel.generateWeeklyReportNow() },
-                        onSaveBudgetCap = { cat, lim, kind -> viewModel.updateBudgetCap(cat, lim, kind) },
-                        onUpdateTx = { id, m, c -> viewModel.updateTransaction(id, m, c) },
-                        onDeleteTx = { viewModel.deleteTransaction(it) },
-                    )
-                    2 -> ForecastScreen(
-                        snap = current,
-                        savedPayoffPlan = savedPayoffPlan,
-                        onSavePlan = { plan -> viewModel.savePayoffPlan(plan) },
-                        onAddDebt = { n, c, b, a, m -> viewModel.addDebt(n, c, b, a, m) },
-                        onDeleteDebt = { viewModel.deleteDebt(it) },
-                    )
-                    else -> CoachScreen(
-                        messages = current.chatMessages,
-                        threads = chatThreads,
-                        activeThreadId = activeThreadId,
-                        pendingActions = pendingActions,
-                        isBusy = isBusy || remoteAgentTyping,
-                        isVoiceListening = isVoiceListening,
-                        voicePartialText = voicePartialText,
-                        speechState = speechState,
-                        speakingText = speakingText,
-                        onSendChat = { msg, speak, atts -> viewModel.sendChat(msg, speak, atts) },
-                        onSelectThread = { viewModel.selectChatThread(it) },
-                        onCreateThread = { viewModel.createChatThread() },
-                        onRenameThread = { id, title -> viewModel.renameChatThread(id, title) },
-                        onDeleteThread = { viewModel.deleteChatThread(it) },
-                        onExecuteWidgetAction = { actionJson -> viewModel.executeWidgetAction(actionJson) },
-                        onConfirmAllActions = { ids -> viewModel.confirmAllPendingActions(ids) },
-                        onCancelAllActions = { ids -> viewModel.cancelAllPendingActions(ids) },
-                        onCancelAction = { id -> viewModel.cancelPendingAction(id) },
-                        onStartVoiceInput = onStartVoiceInput,
-                        onSpeak = onSpeak,
-                    )
+                Column(modifier = Modifier.fillMaxSize()) {
+                    val ota = otaRelease
+                    if (ota != null && ota.isUpdateAvailable && ota.versionCode != dismissedOtaCode) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0xFF10221C),
+                            border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Default.SystemUpdate,
+                                        contentDescription = null,
+                                        tint = Color(0xFF34D399),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            "Update Ready • v${ota.versionName}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = InkPrimary,
+                                            maxLines = 1,
+                                        )
+                                        if (ota.releaseNotes.isNotBlank()) {
+                                            Text(
+                                                ota.releaseNotes,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = InkSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    if (otaDownloadProgress == null) {
+                                        Button(
+                                            onClick = { viewModel.downloadAndInstallOtaUpdate() },
+                                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        ) {
+                                            Text("Install", style = MaterialTheme.typography.labelMedium)
+                                        }
+                                        IconButton(
+                                            onClick = { dismissedOtaCode = ota.versionCode },
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = InkSecondary, modifier = Modifier.size(16.dp))
+                                        }
+                                    } else {
+                                        Text(
+                                            "${(otaDownloadProgress!! * 100).toInt()}%",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFF34D399),
+                                        )
+                                    }
+                                }
+                                if (otaDownloadProgress != null) {
+                                    LinearProgressIndicator(
+                                        progress = { otaDownloadProgress!!.coerceIn(0f, 1f) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 8.dp)
+                                            .clip(RoundedCornerShape(99.dp)),
+                                        color = Color(0xFF34D399),
+                                        trackColor = SurfaceTint,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        when (selectedTab) {
+                            0 -> OverviewScreen(
+                                snap = current,
+                                savedPayoffPlan = savedPayoffPlan,
+                                isBusy = isBusy,
+                                onGenerateSummary = { viewModel.generateDailySummary(pushNotification = false) },
+                                onSpeakText = onSpeak,
+                                onOpenSettings = { showSettings = true },
+                                onJumpToTab = { selectedTab = it },
+                            )
+                            1 -> SpendingScreen(
+                                snap = current,
+                                weeklyReport = weeklyReport,
+                                weeklyReportLoading = weeklyReportLoading,
+                                onRefreshWeeklyReport = { viewModel.generateWeeklyReportNow() },
+                                onSaveBudgetCap = { cat, lim, kind -> viewModel.updateBudgetCap(cat, lim, kind) },
+                                onUpdateTx = { id, m, c -> viewModel.updateTransaction(id, m, c) },
+                                onDeleteTx = { viewModel.deleteTransaction(it) },
+                            )
+                            2 -> ForecastScreen(
+                                snap = current,
+                                savedPayoffPlan = savedPayoffPlan,
+                                onSavePlan = { plan -> viewModel.savePayoffPlan(plan) },
+                                onAddDebt = { n, c, b, a, m -> viewModel.addDebt(n, c, b, a, m) },
+                                onDeleteDebt = { viewModel.deleteDebt(it) },
+                            )
+                            else -> CoachScreen(
+                                messages = current.chatMessages,
+                                threads = chatThreads,
+                                activeThreadId = activeThreadId,
+                                pendingActions = pendingActions,
+                                isBusy = isBusy || remoteAgentTyping,
+                                isVoiceListening = isVoiceListening,
+                                voicePartialText = voicePartialText,
+                                speechState = speechState,
+                                speakingText = speakingText,
+                                onSendChat = { msg, speak, atts -> viewModel.sendChat(msg, speak, atts) },
+                                onSelectThread = { viewModel.selectChatThread(it) },
+                                onCreateThread = { viewModel.createChatThread() },
+                                onRenameThread = { id, title -> viewModel.renameChatThread(id, title) },
+                                onDeleteThread = { viewModel.deleteChatThread(it) },
+                                onExecuteWidgetAction = { actionJson -> viewModel.executeWidgetAction(actionJson) },
+                                onConfirmAllActions = { ids -> viewModel.confirmAllPendingActions(ids) },
+                                onCancelAllActions = { ids -> viewModel.cancelAllPendingActions(ids) },
+                                onCancelAction = { id -> viewModel.cancelPendingAction(id) },
+                                onStartVoiceInput = onStartVoiceInput,
+                                onSpeak = onSpeak,
+                            )
+                        }
+                    }
                 }
             }
         }

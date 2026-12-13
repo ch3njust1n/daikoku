@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -30,6 +31,8 @@ import androidx.compose.ui.unit.dp
 import com.budgetpilot.app.ai.GeminiClient
 import com.budgetpilot.app.data.AppSettings
 import com.budgetpilot.app.data.DashboardSnapshot
+import com.budgetpilot.app.data.OtaReleaseInfo
+import com.budgetpilot.app.data.OtaUpdater
 import com.budgetpilot.app.ui.theme.AlertRed
 import com.budgetpilot.app.ui.theme.BorderHairline
 import com.budgetpilot.app.ui.theme.InkSecondary
@@ -43,6 +46,10 @@ fun SettingsScreen(
     isBusy: Boolean,
     notifListenerGranted: Boolean,
     postNotifGranted: Boolean,
+    otaRelease: OtaReleaseInfo? = null,
+    otaDownloadProgress: Float? = null,
+    onCheckOtaUpdate: () -> Unit = {},
+    onInstallOtaUpdate: () -> Unit = {},
     onSaveSettings: (AppSettings) -> Unit,
     onFetchLiveModels: (String) -> Unit,
     onStartPlaidLink: (AppSettings, String) -> Unit,
@@ -107,6 +114,72 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item { Spacer(Modifier.height(4.dp)) }
+
+        // 0. Over-the-Air App Updates (via Tailscale Mac Server)
+        item {
+            val installedText = "Installed: v${OtaUpdater.installedVersionName} (build ${OtaUpdater.installedVersionCode})"
+            val hasNew = otaRelease?.isUpdateAvailable == true
+            val serverText = when {
+                otaRelease == null -> "Tap Check to query your Mac server"
+                !otaRelease.available -> "No OTA build published yet"
+                hasNew -> "New v${otaRelease.versionName} (build ${otaRelease.versionCode}) • ${"%.1f".format(otaRelease.sizeBytes / 1048576.0)} MB"
+                else -> "Up to date (latest v${otaRelease.versionName})"
+            }
+            SectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Over-the-Air Updates", style = MaterialTheme.typography.titleMedium)
+                    StatusPill(
+                        text = if (hasNew) "Update Ready" else "v${OtaUpdater.installedVersionName}",
+                        positive = true,
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(installedText, style = MaterialTheme.typography.bodySmall, color = InkSecondary)
+                Text(serverText, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                val releaseNotes = otaRelease?.releaseNotes.orEmpty()
+                if (releaseNotes.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(releaseNotes, style = MaterialTheme.typography.labelSmall, color = InkSecondary)
+                }
+                if (otaDownloadProgress != null) {
+                    Spacer(Modifier.height(10.dp))
+                    LinearProgressIndicator(
+                        progress = { otaDownloadProgress.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Downloading & verifying SHA-256… ${(otaDownloadProgress * 100).toInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = InkSecondary,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onCheckOtaUpdate,
+                        enabled = otaDownloadProgress == null,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Check Now")
+                    }
+                    Button(
+                        onClick = onInstallOtaUpdate,
+                        enabled = otaDownloadProgress == null && (otaRelease?.available == true),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(if (hasNew && otaRelease != null) "Install v${otaRelease.versionName}" else "Reinstall")
+                    }
+                }
+            }
+        }
 
         // 1. Plaid Bank Sync (Multi-Institution: Banks, Student Loans, Brokerages)
         item {

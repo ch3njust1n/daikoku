@@ -8,6 +8,7 @@
 finance.db*
 backups/
 attachments/
+ota/
 *.csv
 
 # Python

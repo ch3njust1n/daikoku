@@ -454,6 +454,20 @@ class CdcSyncService : Service() {
             "pending_actions" -> {
                 // Triggers ViewModel to refresh pending confirmation cards live
             }
+            "ota_release" -> {
+                val verCode = payload.optInt("version_code", 0)
+                val verName = payload.optString("version_name", "")
+                val notes = payload.optString("release_notes", "Tap to download & install over the air.")
+                if (verCode > com.budgetpilot.app.data.OtaUpdater.installedVersionCode) {
+                    LocalAlertNotifier.sendNotification(
+                        context = applicationContext,
+                        channelId = LocalAlertNotifier.CHANNEL_SUMMARIES,
+                        title = "Daikoku Update Ready (v$verName)",
+                        body = notes.ifBlank { "Open Daikoku and tap Install to update over the air." },
+                        urgent = false,
+                    )
+                }
+            }
         }
 
         db.markAlertProcessed(dedupKey, "cdc_$table", "$op #$seq")

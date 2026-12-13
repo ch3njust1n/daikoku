@@ -374,7 +374,7 @@ private fun CumulativeSpendCanvas(an: SpendingAnalyticsResult) {
     if (points.isEmpty()) return
 
     val maxY = max(budget, points.last().cum) * 1.12
-    var scrubIdx by remember(points.size) { mutableStateOf<Int?>(null) }
+    var scrubIdx by remember { mutableStateOf<Int?>(null) }
     val activePt = scrubIdx?.let { points.getOrNull(it.coerceIn(0, points.lastIndex)) }
 
     Column {
