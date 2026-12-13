@@ -10,7 +10,9 @@ import csv
 from datetime import date, datetime, timedelta
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import io
+import ipaddress
 import json
 import mimetypes
 import os
@@ -112,15 +114,80 @@ def _is_duplicate_chat_request(client_msg_id: str, user_msg: str, db: FinanceDB)
     return False
 
 
-def _set_agent_run_delta(delta: int) -> None:
+def _set_agent_run_delta(delta: int, db: Optional[FinanceDB] = None) -> None:
     global _ACTIVE_AGENT_RUNS
     with _AGENT_TYPING_LOCK:
         _ACTIVE_AGENT_RUNS = max(0, _ACTIVE_AGENT_RUNS + delta)
+    if db is not None:
+        db.notify_change()
 
 
 def _is_agent_typing() -> bool:
     with _AGENT_TYPING_LOCK:
         return _ACTIVE_AGENT_RUNS > 0
+
+
+_TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+
+
+def _parse_client_ip(raw_ip: str):
+    clean = (raw_ip or "").strip()
+    if "%" in clean:
+        clean = clean.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(clean)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            return addr.ipv4_mapped
+        return addr
+    except ValueError:
+        return None
+
+
+def _is_loopback_ip(raw_ip: str) -> bool:
+    addr = _parse_client_ip(raw_ip)
+    return bool(addr and addr.is_loopback)
+
+
+def _is_allowed_client_ip(raw_ip: str) -> bool:
+    """Allow loopback + Tailscale CGNAT/ULA peers only (blocks untrusted Wi-Fi/LAN peers)."""
+    addr = _parse_client_ip(raw_ip)
+    if not addr:
+        return False
+    if addr.is_loopback:
+        return True
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_V4:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr in _TAILSCALE_V6:
+        return True
+    if os.environ.get("DAIKOKU_ALLOW_LAN") == "1" and addr.is_private:
+        return True
+    return False
+
+
+def _is_allowed_origin(origin: str) -> bool:
+    """Only allow same-machine localhost or Tailscale origins (prevents cross-site attacks)."""
+    if not origin:
+        return False
+    try:
+        u = urlparse(origin.strip())
+    except Exception:
+        return False
+    if u.scheme not in ("http", "https"):
+        return False
+    host = (u.hostname or "").strip().lower()
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    if host.endswith(".ts.net"):
+        return True
+    return _is_allowed_client_ip(host)
+
+
+_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_SNAPSHOT_CACHE: Dict[Tuple[str, int, int, str], Tuple[float, Dict[str, Any]]] = {}
+_SNAPSHOT_TTL_SEC = 30.0
 
 
 def load_dotenv(path: str) -> None:
@@ -169,7 +236,7 @@ def detect_tailscale_ip() -> str:
     return ""
 
 
-def mask_settings(settings: Dict[str, str]) -> Dict[str, Any]:
+def mask_settings(settings: Dict[str, str], include_token: bool = True) -> Dict[str, Any]:
     """Return settings safe for sending to the frontend (masks Gemini API key & email password)."""
     key = settings.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or ""
     has_key = bool(key.strip())
@@ -187,7 +254,7 @@ def mask_settings(settings: Dict[str, str]) -> Dict[str, Any]:
         "ntfy_alert_mode": settings.get("ntfy_alert_mode", "every_purchase"),
         "daily_summary_enabled": settings.get("daily_summary_enabled", "1") == "1",
         "daily_summary_time": settings.get("daily_summary_time", "20:00"),
-        "webhook_token": settings.get("webhook_token", ""),
+        "webhook_token": settings.get("webhook_token", "") if include_token else "",
         "email_enabled": settings.get("email_enabled", "0") == "1",
         "email_imap_host": settings.get("email_imap_host", "imap.gmail.com"),
         "email_imap_port": settings.get("email_imap_port", "993"),
@@ -205,7 +272,14 @@ def mask_settings(settings: Dict[str, str]) -> Dict[str, Any]:
 
 
 def build_full_snapshot(db: FinanceDB, server_port: int = 8765) -> Dict[str, Any]:
-    """Compute the complete live dashboard state from SQLite."""
+    """Compute the complete live dashboard state from SQLite (memoized by DB change generation)."""
+    cache_key = (str(db.db_path), int(server_port), db.change_generation(), date.today().isoformat())
+    now = time.time()
+    with _SNAPSHOT_CACHE_LOCK:
+        cached = _SNAPSHOT_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _SNAPSHOT_TTL_SEC:
+            return dict(cached[1])
+
     profile = db.get_profile()
     debts = db.list_debts()
     budgets = db.list_budgets()
@@ -243,7 +317,7 @@ def build_full_snapshot(db: FinanceDB, server_port: int = 8765) -> Dict[str, Any
     except Exception:
         payoff_plan = None
 
-    return {
+    result = {
         "profile": profile,
         "paycheck": paycheck,
         "rent": rent,
@@ -273,6 +347,11 @@ def build_full_snapshot(db: FinanceDB, server_port: int = 8765) -> Dict[str, Any
             "port": server_port,
         },
     }
+    with _SNAPSHOT_CACHE_LOCK:
+        if len(_SNAPSHOT_CACHE) >= 8:
+            _SNAPSHOT_CACHE.clear()
+        _SNAPSHOT_CACHE[cache_key] = (now, result)
+    return dict(result)
 
 
 def parse_csv_transactions(csv_text: str) -> List[Dict[str, Any]]:
@@ -468,13 +547,86 @@ def make_handler(db: FinanceDB, server_port: int):
                 return
             super().log_message(format, *args)
 
+        def _client_ip(self) -> str:
+            try:
+                return str(self.client_address[0])
+            except Exception:
+                return ""
+
+        def _extract_token(self, qs: Optional[Dict[str, List[str]]] = None, body: Optional[Dict[str, Any]] = None) -> str:
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                tok = auth[7:].strip()
+                if tok:
+                    return tok
+            for hdr in ("X-Webhook-Token", "X-BudgetPilot-Token", "X-Daikoku-Token"):
+                v = (self.headers.get(hdr) or "").strip()
+                if v:
+                    return v
+            if qs:
+                v = (qs.get("token", [""])[0] or "").strip()
+                if v:
+                    return v
+            if body and isinstance(body, dict):
+                v = str(body.get("token") or "").strip()
+                if v:
+                    return v
+            return ""
+
+        def _has_valid_token(self, qs: Optional[Dict[str, List[str]]] = None, body: Optional[Dict[str, Any]] = None) -> bool:
+            expected = (db.get_settings().get("webhook_token") or "").strip()
+            if not expected:
+                return True
+            provided = self._extract_token(qs=qs, body=body)
+            return bool(provided) and hmac.compare_digest(provided, expected)
+
+        def _send_security_and_cors_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Referrer-Policy", "no-referrer")
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and _is_allowed_origin(origin):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+
+        def _enforce_policy(
+            self,
+            path: str,
+            qs: Optional[Dict[str, List[str]]] = None,
+            body: Optional[Dict[str, Any]] = None,
+            allow_unauth_health: bool = False,
+        ) -> bool:
+            """Enforce IP allowlist (loopback + Tailscale), strict Origin CSRF check, and token auth."""
+            cip = self._client_ip()
+            if not _is_allowed_client_ip(cip):
+                self._send_json({"error": "Forbidden: client network not allowed"}, status=403)
+                return False
+
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and not _is_allowed_origin(origin):
+                self._send_json({"error": "Forbidden: cross-origin request blocked"}, status=403)
+                return False
+
+            if not path.startswith("/api/"):
+                return True
+            if allow_unauth_health and path == "/api/health":
+                return True
+            # Local loopback browser UI is trusted (protected against malicious sites via Origin check above);
+            # remote Tailscale/network clients MUST authenticate with X-Webhook-Token on all API routes.
+            if _is_loopback_ip(cip):
+                return True
+            if not self._has_valid_token(qs=qs, body=body):
+                self._send_json({"error": "Unauthorized: missing or invalid token"}, status=401)
+                return False
+            return True
+
         def _send_json(self, payload: Any, status: int = 200) -> None:
             raw = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self._send_security_and_cors_headers()
             self.end_headers()
             self.wfile.write(raw)
 
@@ -488,10 +640,19 @@ def make_handler(db: FinanceDB, server_port: int):
             return json.loads(body.decode("utf-8"))
 
         def do_OPTIONS(self) -> None:
+            if not _is_allowed_client_ip(self._client_ip()):
+                self.send_response(HTTPStatus.FORBIDDEN)
+                self.end_headers()
+                return
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and not _is_allowed_origin(origin):
+                self.send_response(HTTPStatus.FORBIDDEN)
+                self.end_headers()
+                return
             self.send_response(HTTPStatus.NO_CONTENT)
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self._send_security_and_cors_headers()
             self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Webhook-Token")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Webhook-Token, X-BudgetPilot-Token, X-Daikoku-Token, Authorization")
             self.end_headers()
 
         def do_GET(self) -> None:
@@ -499,7 +660,13 @@ def make_handler(db: FinanceDB, server_port: int):
             path = parsed.path
             qs = parse_qs(parsed.query)
 
+            if not self._enforce_policy(path, qs=qs, allow_unauth_health=True):
+                return
+
             if path == "/api/health":
+                trusted = _is_loopback_ip(self._client_ip()) or self._has_valid_token(qs=qs)
+                if not trusted:
+                    return self._send_json({"ok": True, "app": "daikoku", "port": server_port})
                 return self._send_json(
                     {
                         "ok": True,
@@ -533,13 +700,10 @@ def make_handler(db: FinanceDB, server_port: int):
                 return self._send_json({"actions": db.list_pending_actions(limit=30)})
 
             if path == "/api/settings":
-                return self._send_json(mask_settings(db.get_settings()))
+                return self._send_json(mask_settings(db.get_settings(), include_token=True))
 
             if path == "/api/cdc/events":
-                settings = db.get_settings()
-                expected = settings.get("webhook_token", "")
-                provided = (self.headers.get("X-Webhook-Token") or qs.get("token", [""])[0]).strip()
-                if expected and provided != expected:
+                if not self._has_valid_token(qs=qs):
                     return self._send_json({"error": "Invalid token"}, status=401)
                 since_raw = str(qs.get("since", ["0"])[0] or "0").strip().lower()
                 since = db.latest_cdc_seq() if since_raw == "latest" else int(since_raw)
@@ -547,10 +711,7 @@ def make_handler(db: FinanceDB, server_port: int):
                 return self._send_json({"latest_seq": db.latest_cdc_seq(), "events": events})
 
             if path == "/api/cdc/stream":
-                settings = db.get_settings()
-                expected = settings.get("webhook_token", "")
-                provided = (self.headers.get("X-Webhook-Token") or qs.get("token", [""])[0]).strip()
-                if expected and provided != expected:
+                if not self._has_valid_token(qs=qs):
                     return self._send_json({"error": "Invalid token"}, status=401)
                 since_raw = str(qs.get("since", ["0"])[0] or "0").strip().lower()
                 since = db.latest_cdc_seq() if since_raw == "latest" else int(since_raw)
@@ -559,11 +720,13 @@ def make_handler(db: FinanceDB, server_port: int):
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "keep-alive")
                 self.send_header("X-Accel-Buffering", "no")
+                self._send_security_and_cors_headers()
                 self.end_headers()
 
                 last_seq = since
                 last_ping = time.time()
                 last_sent_typing = _is_agent_typing()
+                seen_gen = db.change_generation()
                 try:
                     # Send initial hello + latest seq + live typing state
                     hello = json.dumps({"latest_seq": db.latest_cdc_seq(), "connected": True, "typing": last_sent_typing})
@@ -592,7 +755,9 @@ def make_handler(db: FinanceDB, server_port: int):
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
                             last_ping = time.time()
-                        time.sleep(0.35)
+                        # Event-driven wait: zero idle SQLite polling, <5ms wakeup on writes or typing changes
+                        wait_for = max(0.1, 10.0 - (time.time() - last_ping))
+                        seen_gen = db.wait_for_change(seen_gen, timeout=wait_for)
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
                 return
@@ -611,6 +776,7 @@ def make_handler(db: FinanceDB, server_port: int):
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Disposition", f'attachment; filename="daikoku-export-{date.today().isoformat()}.json"')
                 self.send_header("Content-Length", str(len(payload)))
+                self._send_security_and_cors_headers()
                 self.end_headers()
                 self.wfile.write(payload)
                 return
@@ -620,11 +786,12 @@ def make_handler(db: FinanceDB, server_port: int):
 
         def _serve_static(self, req_path: str) -> None:
             rel = "index.html" if req_path in ("/", "") else req_path.lstrip("/")
-            # Prevent path traversal
-            full_path = os.path.normpath(os.path.join(STATIC_DIR, rel))
-            if not full_path.startswith(STATIC_DIR) or not os.path.isfile(full_path):
+            # Prevent path traversal via canonical commonpath check
+            static_root = os.path.realpath(STATIC_DIR)
+            full_path = os.path.realpath(os.path.join(static_root, rel))
+            if os.path.commonpath([static_root, full_path]) != static_root or not os.path.isfile(full_path):
                 # Fallback to index.html for SPA routes
-                full_path = os.path.join(STATIC_DIR, "index.html")
+                full_path = os.path.join(static_root, "index.html")
             if not os.path.isfile(full_path):
                 self.send_error(404, "Not found")
                 return
@@ -635,15 +802,21 @@ def make_handler(db: FinanceDB, server_port: int):
             self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8" if (mime or "").startswith("text/") or mime in ("application/javascript", "application/json") else (mime or "application/octet-stream"))
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-cache")
+            self._send_security_and_cors_headers()
             self.end_headers()
             self.wfile.write(data)
 
         def do_POST(self) -> None:
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
             try:
                 body = self._read_json()
             except Exception as exc:
                 return self._send_json({"error": f"Invalid JSON: {exc}"}, status=400)
+
+            if not self._enforce_policy(path, qs=qs, body=body):
+                return
 
             try:
                 if path == "/api/profile":
@@ -711,13 +884,7 @@ def make_handler(db: FinanceDB, server_port: int):
                     )
 
                 if path == "/api/webhook/transaction":
-                    settings = db.get_settings()
-                    expected_token = settings.get("webhook_token", "")
-                    provided_token = (
-                        self.headers.get("X-Webhook-Token")
-                        or str(body.get("token") or "")
-                    ).strip()
-                    if expected_token and provided_token != expected_token and not body.get("local_test"):
+                    if not body.get("local_test") and not self._has_valid_token(qs=qs, body=body):
                         return self._send_json({"error": "Invalid webhook token"}, status=401)
 
                     if body.get("raw_text"):
@@ -757,7 +924,7 @@ def make_handler(db: FinanceDB, server_port: int):
                             }
                         )
                     history = db.list_chat_messages(limit=20)
-                    _set_agent_run_delta(1)
+                    _set_agent_run_delta(1, db)
                     try:
                         db.add_chat_message("user", user_msg)
                         reply, model_used, artifacts = run_coach_agent(
@@ -774,7 +941,7 @@ def make_handler(db: FinanceDB, server_port: int):
                             artifacts_json=json.dumps(artifacts),
                         )
                     finally:
-                        _set_agent_run_delta(-1)
+                        _set_agent_run_delta(-1, db)
                     return self._send_json(
                         {
                             "reply": saved_reply,
@@ -1066,18 +1233,26 @@ def make_handler(db: FinanceDB, server_port: int):
                 if path == "/api/notifications/test":
                     settings = db.get_settings()
                     topic = str(body.get("ntfy_topic") or settings.get("ntfy_topic") or "").strip()
-                    server = str(body.get("ntfy_server") or settings.get("ntfy_server") or "https://ntfy.sh").strip()
+                    configured_server = (settings.get("ntfy_server") or "https://ntfy.sh").strip()
+                    requested_server = str(body.get("ntfy_server") or configured_server).strip()
+                    # Prevent SSRF: only allow the configured ntfy server or official https://ntfy.sh
+                    if requested_server not in (configured_server, "https://ntfy.sh"):
+                        return self._send_json(
+                            {"error": "ntfy_server must match configured settings or https://ntfy.sh"},
+                            status=400,
+                        )
+                    server = requested_server
                     ok, err = send_ntfy_push(
                         server,
                         topic,
-                        title="BudgetPilot Test Alert",
+                        title="Daikoku Test Alert",
                         message="Connected! Real-time purchase alerts & daily summaries will appear on your Android phone right here.",
                         priority="high",
                         tags="white_check_mark,moneybag",
                     )
                     log = db.log_notification(
                         channel="ntfy_android",
-                        title="BudgetPilot Test Alert",
+                        title="Daikoku Test Alert",
                         message="Android push connection test",
                         priority="high",
                         status="sent" if ok else "failed",
@@ -1088,15 +1263,7 @@ def make_handler(db: FinanceDB, server_port: int):
                     )
 
                 if path == "/api/sync/full":
-                    qs = parse_qs(urlparse(self.path).query)
-                    token = (
-                        (qs.get("token", [""])[0] or "").strip()
-                        or str(body.get("token") or "").strip()
-                        or (self.headers.get("X-BudgetPilot-Token") or "").strip()
-                    )
-                    settings = db.get_settings()
-                    expected = (settings.get("webhook_token") or "").strip()
-                    if expected and token != expected:
+                    if not self._has_valid_token(qs=qs, body=body):
                         return self._send_json({"error": "Invalid token"}, status=401)
 
                     backed_up_tx = 0
@@ -1258,11 +1425,16 @@ def make_handler(db: FinanceDB, server_port: int):
                 return self._send_json({"error": f"Server error: {exc}"}, status=500)
 
         def do_PUT(self) -> None:
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
             try:
                 body = self._read_json()
             except Exception as exc:
                 return self._send_json({"error": f"Invalid JSON: {exc}"}, status=400)
+
+            if not self._enforce_policy(path, qs=qs, body=body):
+                return
 
             m = re.match(r"^/api/debts/(\d+)$", path)
             if m:
@@ -1275,7 +1447,12 @@ def make_handler(db: FinanceDB, server_port: int):
             return self._send_json({"error": f"Unknown PUT endpoint: {path}"}, status=404)
 
         def do_DELETE(self) -> None:
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+            if not self._enforce_policy(path, qs=qs):
+                return
+
             m_debt = re.match(r"^/api/debts/(\d+)$", path)
             if m_debt:
                 ok = db.delete_debt(int(m_debt.group(1)))

@@ -11,10 +11,12 @@ Gives the BudgetPilot AI Coach full ability to:
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import urllib.error
@@ -31,6 +33,50 @@ from gemini_client import (
 from plaid_sync import sync_plaid_to_server_db
 
 
+_SECRET_TABLES = frozenset({"settings", "plaid_items"})
+_SAFE_ANALYTICS_TABLES = (
+    "profile",
+    "debts",
+    "investments",
+    "budgets",
+    "transactions",
+    "daily_summaries",
+    "chat_messages",
+    "pending_actions",
+)
+
+# Model circuit-breaker: avoids wasting 22s on every turn when a primary model is degraded/503
+_MODEL_COOLDOWN_LOCK = threading.Lock()
+_MODEL_COOLDOWN_UNTIL: Dict[str, float] = {}
+_MODEL_COOLDOWN_SECONDS = 900.0  # 15 minutes
+
+
+def _order_candidates_with_cooldown(candidates: List[str]) -> List[str]:
+    now = time.time()
+    healthy: List[str] = []
+    cooling: List[str] = []
+    with _MODEL_COOLDOWN_LOCK:
+        for m in candidates:
+            until = _MODEL_COOLDOWN_UNTIL.get(m, 0.0)
+            if until > now:
+                cooling.append(m)
+            else:
+                if m in _MODEL_COOLDOWN_UNTIL:
+                    _MODEL_COOLDOWN_UNTIL.pop(m, None)
+                healthy.append(m)
+    return healthy + cooling
+
+
+def _mark_model_cooldown(model_name: str, seconds: float = _MODEL_COOLDOWN_SECONDS) -> None:
+    with _MODEL_COOLDOWN_LOCK:
+        _MODEL_COOLDOWN_UNTIL[model_name] = time.time() + seconds
+
+
+def _clear_model_cooldown(model_name: str) -> None:
+    with _MODEL_COOLDOWN_LOCK:
+        _MODEL_COOLDOWN_UNTIL.pop(model_name, None)
+
+
 TOOL_DECLARATIONS = [
     {
         "name": "query_database",
@@ -40,7 +86,7 @@ TOOL_DECLARATIONS = [
             "investments(id,account_name,institution_name,account_type,balance,cost_basis,holdings_count), "
             "budgets(category,monthly_limit,kind), "
             "transactions(id,date,merchant,category,amount,tx_type,source,notes), "
-            "plaid_items(id,institution_name,item_type,last_synced), daily_summaries."
+            "daily_summaries, pending_actions."
         ),
         "parameters": {
             "type": "OBJECT",
@@ -160,6 +206,21 @@ TOOL_DECLARATIONS = [
 ]
 
 
+def _sqlite_ro_authorizer(action: int, arg1: Optional[str], arg2: Optional[str], dbname: Optional[str], source: Optional[str]) -> int:
+    """C-level SQLite authorizer blocking writes and secret tables (settings, plaid_items)."""
+    if action in (sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION):
+        if arg1 and str(arg1).strip().lower() in _SECRET_TABLES:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA:
+        if arg2 and str(arg2).strip().lower() in _SECRET_TABLES:
+            return sqlite3.SQLITE_DENY
+        if arg1 and str(arg1).strip().lower() in ("table_info", "table_list", "index_list"):
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_DENY
+
+
 def _exec_query_database(db_path: str, sql: str) -> Dict[str, Any]:
     clean = (sql or "").strip()
     if not clean:
@@ -169,9 +230,12 @@ def _exec_query_database(db_path: str, sql: str) -> Dict[str, Any]:
         return {"error": "Only read-only SELECT/WITH/PRAGMA queries are allowed in query_database."}
     if re.search(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|ATTACH|DETACH|VACUUM)\b", clean, re.I):
         return {"error": "Mutating SQL keywords are blocked in query_database. Use modify_app_data instead."}
+    if re.search(r"\b(settings|plaid_items)\b", clean, re.I):
+        return {"error": "Access to secret tables (settings, plaid_items) is blocked."}
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
         conn.row_factory = sqlite3.Row
+        conn.set_authorizer(_sqlite_ro_authorizer)
         try:
             cur = conn.execute(clean)
             rows = cur.fetchmany(200)
@@ -188,15 +252,82 @@ def _exec_query_database(db_path: str, sql: str) -> Dict[str, Any]:
         return {"error": str(exc)}
 
 
+def _create_sanitized_readonly_db(src_db_path: str, dst_db_path: str) -> None:
+    """Create a temporary SQLite copy containing ONLY non-secret analytics tables."""
+    src = sqlite3.connect(f"file:{src_db_path}?mode=ro", uri=True, timeout=5.0)
+    dst = sqlite3.connect(dst_db_path, timeout=5.0)
+    try:
+        for tbl in _SAFE_ANALYTICS_TABLES:
+            row = src.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+            ).fetchone()
+            if not row or not row[0]:
+                continue
+            dst.execute(row[0])
+            cur = src.execute(f'SELECT * FROM "{tbl}"')
+            cols = [d[0] for d in (cur.description or [])]
+            if not cols:
+                continue
+            data = cur.fetchall()
+            if data:
+                placeholders = ",".join("?" for _ in cols)
+                col_list = ",".join(f'"{c}"' for c in cols)
+                dst.executemany(f'INSERT INTO "{tbl}" ({col_list}) VALUES ({placeholders})', data)
+        dst.commit()
+    finally:
+        src.close()
+        dst.close()
+    try:
+        os.chmod(dst_db_path, 0o400)
+    except OSError:
+        pass
+
+
+def _build_macos_sandbox_profile(real_tmpdir: str, real_db_path: str) -> str:
+    """macOS Seatbelt profile: no network, writes restricted to tmpdir, blocks credential dirs & live DB."""
+    def _sb_escape(p: str) -> str:
+        return p.replace("\\", "\\\\").replace('"', '\\"')
+
+    home = os.path.realpath(os.path.expanduser("~"))
+    db_dir = os.path.dirname(real_db_path)
+    blocked_read_subpaths = [
+        os.path.join(home, ".ssh"),
+        os.path.join(home, ".aws"),
+        os.path.join(home, ".gnupg"),
+        os.path.join(home, ".gemini"),
+        os.path.join(home, ".config"),
+        db_dir,
+    ]
+    deny_reads = "\n".join(
+        f'(deny file-read* (subpath "{_sb_escape(p)}"))'
+        for p in dict.fromkeys(blocked_read_subpaths)
+        if p and not real_tmpdir.startswith(p)
+    )
+    return (
+        "(version 1)\n"
+        "(allow default)\n"
+        "(deny network*)\n"
+        '(deny file-write* (subpath "/"))\n'
+        f'(allow file-write* (subpath "{_sb_escape(real_tmpdir)}"))\n'
+        f"{deny_reads}\n"
+        f'(allow file-read* (subpath "{_sb_escape(real_tmpdir)}"))\n'
+    )
+
+
 def _exec_run_python(db_path: str, code: str, visualizations: List[Dict[str, Any]]) -> Dict[str, Any]:
     t0 = time.time()
-    viz_file = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False)
-    viz_path = viz_file.name
-    viz_file.close()
+    tmpdir = tempfile.mkdtemp(prefix="daikoku_py_")
+    real_tmpdir = os.path.realpath(tmpdir)
+    viz_path = os.path.join(real_tmpdir, "viz.json")
+    sanitized_db = os.path.join(real_tmpdir, "analytics_ro.db")
+    script_path = os.path.join(real_tmpdir, "run.py")
 
-    prelude = f"""
+    try:
+        _create_sanitized_readonly_db(db_path, sanitized_db)
+
+        prelude = f"""
 import sqlite3, json, math, statistics, random, datetime, collections, itertools, csv
-DB_PATH = {json.dumps(db_path)}
+DB_PATH = {json.dumps(sanitized_db)}
 _VIZ_OUT = []
 
 def query(sql, params=()):
@@ -210,21 +341,34 @@ def query(sql, params=()):
 def emit_html(title, html, height=380):
     _VIZ_OUT.append({{"title": str(title), "html": str(html), "height": int(height)}})
 """
-    epilogue = f"""
+        epilogue = f"""
 with open({json.dumps(viz_path)}, "w", encoding="utf-8") as _fh:
     json.dump(_VIZ_OUT, _fh)
 """
-    script_file = tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, encoding="utf-8")
-    try:
-        script_file.write(prelude + "\n" + (code or "") + "\n" + epilogue)
-        script_file.close()
+        with open(script_path, "w", encoding="utf-8") as fh:
+            fh.write(prelude + "\n" + (code or "") + "\n" + epilogue)
+
+        # Strip all host secrets from subprocess environment
+        clean_env = {
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "HOME": real_tmpdir,
+            "TMPDIR": real_tmpdir,
+        }
+
+        cmd = [sys.executable, "-I", script_path]
+        if sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec"):
+            sb_profile = _build_macos_sandbox_profile(real_tmpdir, os.path.realpath(db_path))
+            cmd = ["/usr/bin/sandbox-exec", "-p", sb_profile] + cmd
 
         proc = subprocess.run(
-            [sys.executable, script_file.name],
+            cmd,
             capture_output=True,
             text=True,
             timeout=15,
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            cwd=real_tmpdir,
+            env=clean_env,
         )
         emitted = []
         if os.path.exists(viz_path) and os.path.getsize(viz_path) > 0:
@@ -254,11 +398,7 @@ with open({json.dumps(viz_path)}, "w", encoding="utf-8") as _fh:
     except Exception as exc:
         return {"error": str(exc)}
     finally:
-        for p in (script_file.name, viz_path):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 VALID_MODIFY_ACTIONS = {
@@ -545,7 +685,7 @@ def run_coach_agent(
         "gemini-3.5-flash-lite",
         "gemini-flash-lite-latest",
     )
-    model_candidates = [model] + [m for m in fallback_pool if m != model]
+    model_candidates = _order_candidates_with_cooldown([model] + [m for m in fallback_pool if m != model])
 
     for _step in range(6):
         body, err = None, ""
@@ -559,12 +699,14 @@ def run_coach_agent(
             if body and not err:
                 used_model = cand
                 model = cand
+                _clear_model_cooldown(cand)
                 # Keep the healthy model FIRST for subsequent tool steps so we never re-hit a slow/429 model!
                 if model_candidates[0] != cand:
                     model_candidates = [cand] + [m for m in model_candidates if m != cand]
                 break
             if err and ("503" in err or "429" in err or "404" in err or "timed out" in err.lower() or "high demand" in err.lower()):
-                time.sleep(0.3)
+                _mark_model_cooldown(cand)
+                time.sleep(0.2)
                 continue
             break
 

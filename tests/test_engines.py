@@ -211,7 +211,7 @@ class TestHTTPAPI(unittest.TestCase):
     def tearDown(self):
         self.tmpdir.cleanup()
 
-    def _req(self, method: str, path: str, body=None, headers=None):
+    def _req(self, method: str, path: str, body=None, headers=None, client_ip: str = "127.0.0.1"):
         hdrs = {"Host": "127.0.0.1:8765"}
         hdrs.update(headers or {})
         payload = b""
@@ -222,11 +222,12 @@ class TestHTTPAPI(unittest.TestCase):
         header_lines = "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
         raw_req = f"{method} {path} HTTP/1.1\r\n{header_lines}\r\n".encode("utf-8") + payload
         sock = _FakeSocket(raw_req)
-        self.handler_cls(sock, ("127.0.0.1", 55555), _DummyServer())
+        self.handler_cls(sock, (client_ip, 55555), _DummyServer())
         raw_resp = sock._wfile.getvalue().decode("utf-8", errors="replace")
         head, _, resp_body = raw_resp.partition("\r\n\r\n")
         status_line = head.splitlines()[0]
         status_code = int(status_line.split()[1])
+        self._last_headers = head
         return status_code, resp_body
 
     def test_static_and_api_end_to_end(self):
@@ -384,6 +385,75 @@ class TestHTTPAPI(unittest.TestCase):
         self.assertEqual(code_c, 200)
         self.assertEqual(json.loads(raw_c)["cancelled_count"], 2)
         self.assertEqual(len(self.db.list_pending_actions(status="pending")), 0)
+
+    def test_security_hardening_and_sandbox_isolation(self):
+        import stat
+        import coach_agent
+
+        token = self.db.get_settings()["webhook_token"]
+
+        # 1. File permissions restricted to owner-only (0600)
+        mode = stat.S_IMODE(os.stat(self.db.db_path).st_mode)
+        self.assertEqual(mode, 0o600)
+
+        # 2. Untrusted LAN IP (non-loopback, non-Tailscale) is rejected with 403
+        code_lan, _ = self._req("GET", "/api/dashboard", client_ip="192.168.1.99")
+        self.assertEqual(code_lan, 403)
+
+        # 3. Tailscale peer MUST authenticate with X-Webhook-Token
+        code_ts_unauth, _ = self._req("GET", "/api/dashboard", client_ip="100.121.57.83")
+        self.assertEqual(code_ts_unauth, 401)
+        code_ts_ok, _ = self._req(
+            "GET",
+            "/api/dashboard",
+            headers={"X-Webhook-Token": token},
+            client_ip="100.121.57.83",
+        )
+        self.assertEqual(code_ts_ok, 200)
+
+        # 4. Malicious cross-origin website is blocked (no wildcard CORS!)
+        code_evil, _ = self._req("GET", "/api/dashboard", headers={"Origin": "https://evil.example.com"})
+        self.assertEqual(code_evil, 403)
+        self.assertNotIn("Access-Control-Allow-Origin: *", self._last_headers)
+
+        code_local_origin, _ = self._req("GET", "/api/dashboard", headers={"Origin": "http://127.0.0.1:8790"})
+        self.assertEqual(code_local_origin, 200)
+        self.assertIn("Access-Control-Allow-Origin: http://127.0.0.1:8790", self._last_headers)
+
+        # 5. SSRF protection on /api/notifications/test
+        code_ssrf, _ = self._req(
+            "POST",
+            "/api/notifications/test",
+            {"ntfy_server": "http://169.254.169.254/latest/meta-data"},
+        )
+        self.assertEqual(code_ssrf, 400)
+
+        # 6. Agent query_database blocks secret tables (settings, plaid_items)
+        self.assertIn("error", coach_agent._exec_query_database(self.db.db_path, "SELECT * FROM settings"))
+        self.assertIn("error", coach_agent._exec_query_database(self.db.db_path, "SELECT * FROM plaid_items"))
+        ok_sql = coach_agent._exec_query_database(self.db.db_path, "SELECT count(*) AS n FROM debts")
+        self.assertNotIn("error", ok_sql)
+
+        # 7. Agent run_python sandbox physically isolates secrets & strips env
+        viz = []
+        py_res = coach_agent._exec_run_python(
+            self.db.db_path,
+            'import os\nprint("n=", query("SELECT count(*) AS n FROM debts")[0]["n"])\n'
+            'try:\n  query("SELECT * FROM settings")\n  print("LEAK")\n'
+            'except Exception:\n  print("NO_SETTINGS")\n'
+            'print("HAS_GEMINI_ENV=", "GEMINI_API_KEY" in os.environ)\n',
+            viz,
+        )
+        self.assertEqual(py_res["exit_code"], 0)
+        self.assertIn("NO_SETTINGS", py_res["stdout"])
+        self.assertIn("HAS_GEMINI_ENV= False", py_res["stdout"])
+        self.assertNotIn("LEAK", py_res["stdout"])
+
+        # 8. Model cooldown circuit-breaker puts degraded models at the back
+        coach_agent._mark_model_cooldown("gemini-4-hydrogen", seconds=60.0)
+        ordered = coach_agent._order_candidates_with_cooldown(["gemini-4-hydrogen", "gemini-3-flash-preview"])
+        self.assertEqual(ordered[0], "gemini-3-flash-preview")
+        coach_agent._clear_model_cooldown("gemini-4-hydrogen")
 
 
 if __name__ == "__main__":

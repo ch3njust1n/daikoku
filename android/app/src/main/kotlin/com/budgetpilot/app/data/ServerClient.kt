@@ -183,13 +183,13 @@ object ServerClient {
         val candidates = candidateBaseUrls(settings.cdcServerUrl)
         if (candidates.isEmpty()) throw IOException("Server URL not configured")
         val token = settings.cdcToken.trim()
-        val tokEnc = URLEncoder.encode(token, "UTF-8")
         var lastError: Exception? = null
 
         for (base in candidates) {
             var conn: HttpURLConnection? = null
             try {
-                val streamUrl = "$base/api/cdc/stream?since=$sinceSeq&token=$tokEnc"
+                // Authenticate via X-Webhook-Token header only (never expose token in URL query string)
+                val streamUrl = "$base/api/cdc/stream?since=$sinceSeq"
                 conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     setRequestProperty("Accept", "text/event-stream")

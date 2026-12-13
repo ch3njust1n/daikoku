@@ -115,9 +115,12 @@
   }
 
   async function api(path, opts = {}) {
+    const token = state.snap && state.snap.settings && state.snap.settings.webhook_token;
+    const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+    if (token) headers["X-Webhook-Token"] = token;
     const res = await fetch(path, {
-      headers: { "Content-Type": "application/json" },
       ...opts,
+      headers,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -159,6 +162,25 @@
   }
 
   let cdcSource = null;
+  function updateTypingIndicatorInPlace() {
+    if (state.view !== "agent") return;
+    const slot = document.getElementById("agent-typing-slot");
+    const sendBtn = document.getElementById("btn-chat-send");
+    const active = !!(state.busy || state.remoteAgentTyping);
+    if (slot) {
+      slot.innerHTML = active
+        ? `<div class="rm-chat-bubble assistant"><div class="rm-typing-dots"><span></span><span></span><span></span></div></div>`
+        : "";
+      if (active) {
+        const list = document.getElementById("chat-list");
+        if (list) list.scrollTop = list.scrollHeight;
+      }
+    }
+    if (sendBtn) {
+      sendBtn.textContent = active ? "…" : "Send";
+    }
+  }
+
   function rerenderAgentPreservingInput() {
     if (state.view !== "agent") return;
     const inp = document.getElementById("chat-input");
@@ -191,7 +213,7 @@
           const d = JSON.parse(e.data);
           if (typeof d.typing === "boolean" && state.remoteAgentTyping !== d.typing) {
             state.remoteAgentTyping = d.typing;
-            rerenderAgentPreservingInput();
+            updateTypingIndicatorInPlace();
           }
         } catch (_) {}
       });
@@ -201,7 +223,7 @@
           const next = !!d.typing;
           if (state.remoteAgentTyping !== next) {
             state.remoteAgentTyping = next;
-            rerenderAgentPreservingInput();
+            updateTypingIndicatorInPlace();
           }
         } catch (_) {}
       });
@@ -228,15 +250,25 @@
     } catch (_) {}
   }
 
+  let _forecastTimer = null;
+  let _forecastReqSeq = 0;
+  function scheduleForecast(delayMs = 180) {
+    clearTimeout(_forecastTimer);
+    _forecastTimer = setTimeout(() => loadForecast(), delayMs);
+  }
+
   async function loadForecast() {
+    const seq = ++_forecastReqSeq;
     try {
-      state.forecast = await api("/api/analytics/forecast", {
+      const fc = await api("/api/analytics/forecast", {
         method: "POST",
         body: JSON.stringify(state.forecastParams),
       });
+      if (seq !== _forecastReqSeq) return; // drop stale out-of-order response
+      state.forecast = fc;
       if (state.view === "forecast") render();
     } catch (err) {
-      toast(`Forecast error: ${err.message}`);
+      if (seq === _forecastReqSeq) toast(`Forecast error: ${err.message}`);
     }
   }
 
@@ -969,14 +1001,14 @@
         <div class="rm-chat-list" id="chat-list">
           ${bubbles || `<div class="rm-muted">Ask anything — query your spending via SQL, run Python simulations, optimize debt payoff, visualize cash flow, or ask me to add/edit/remove data (I'll always confirm first).</div>`}
           ${groupedPendingCard}
-          ${(state.busy || state.remoteAgentTyping) ? `<div class="rm-chat-bubble assistant"><div class="rm-typing-dots"><span></span><span></span><span></span></div></div>` : ""}
+          <div id="agent-typing-slot">${(state.busy || state.remoteAgentTyping) ? `<div class="rm-chat-bubble assistant"><div class="rm-typing-dots"><span></span><span></span><span></span></div></div>` : ""}</div>
         </div>
 
         ${audioBar}
         ${replyBanner}
         <form id="chat-form" style="display:flex;gap:10px;align-items:flex-end;">
           <textarea class="rm-input rm-chat-textarea" id="chat-input" rows="1" placeholder="Ask anything… (Shift+Enter for newline)"></textarea>
-          <button class="rm-btn-pill rm-btn-primary" type="submit" style="height:40px;">${(state.busy || state.remoteAgentTyping) ? "…" : "Send"}</button>
+          <button class="rm-btn-pill rm-btn-primary" id="btn-chat-send" type="submit" style="height:40px;">${(state.busy || state.remoteAgentTyping) ? "…" : "Send"}</button>
         </form>
       </div>
     `;
@@ -1171,7 +1203,7 @@
       });
       el.addEventListener("change", (e) => {
         state.forecastParams[key] = Number(e.target.value);
-        loadForecast();
+        scheduleForecast(160);
       });
     };
     bindSlider("fc-rent", "fc-rent-lbl", "est_rent", (v) => `${fmtMoney(v)}/mo`);

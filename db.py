@@ -6,6 +6,7 @@ import os
 import random
 import secrets
 import sqlite3
+import threading
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 
@@ -87,7 +88,40 @@ def infer_category(text: str) -> str:
 class FinanceDB:
     def __init__(self, db_path: str = DEFAULT_DB_PATH):
         self.db_path = db_path
+        self._cdc_cond = threading.Condition()
+        self._change_gen = 0
+        self._writes_since_prune = 0
         self.init_db()
+        self.harden_permissions()
+
+    def harden_permissions(self) -> None:
+        """Restrict SQLite DB and WAL sidecars to owner-only (0600)."""
+        for suffix in ("", "-wal", "-shm"):
+            p = self.db_path + suffix
+            if os.path.exists(p):
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
+
+    def notify_change(self) -> int:
+        """Bump monotonic change generation and wake any waiting SSE streams immediately."""
+        with self._cdc_cond:
+            self._change_gen += 1
+            gen = self._change_gen
+            self._cdc_cond.notify_all()
+            return gen
+
+    def change_generation(self) -> int:
+        with self._cdc_cond:
+            return self._change_gen
+
+    def wait_for_change(self, seen_gen: int, timeout: float = 10.0) -> int:
+        """Block until change_generation() > seen_gen or timeout expires."""
+        with self._cdc_cond:
+            if self._change_gen == seen_gen:
+                self._cdc_cond.wait(timeout=max(0.05, timeout))
+            return self._change_gen
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -95,11 +129,22 @@ class FinanceDB:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
+        changed = False
         try:
             with conn:
                 yield conn
+            changed = conn.total_changes > 0
         finally:
             conn.close()
+        if changed:
+            self.notify_change()
+            self._writes_since_prune += 1
+            if self._writes_since_prune >= 100:
+                self._writes_since_prune = 0
+                try:
+                    self.prune_old_logs()
+                except Exception:
+                    pass
 
     def init_db(self) -> None:
         with self._connect() as conn:
@@ -381,6 +426,9 @@ class FinanceDB:
                     INSERT INTO cdc_events (table_name, op, record_id, payload_json)
                     VALUES ('budgets', 'DELETE', OLD.category, json_object('category', OLD.category));
                 END;
+
+                CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_actions(status);
+                CREATE INDEX IF NOT EXISTS idx_tx_date_amt ON transactions(date, amount);
                 """
             )
 
@@ -1010,6 +1058,34 @@ class FinanceDB:
         with self._connect() as conn:
             row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM cdc_events").fetchone()
             return int(row["m"]) if row else 0
+
+    def prune_old_logs(self, max_cdc: int = 2000, max_notifications: int = 500) -> None:
+        """Keep cdc_events and notification_logs bounded over long-term use."""
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    DELETE FROM cdc_events
+                    WHERE seq <= COALESCE(
+                        (SELECT seq FROM cdc_events ORDER BY seq DESC LIMIT 1 OFFSET ?),
+                        0
+                    )
+                    """,
+                    (max(100, int(max_cdc)),),
+                )
+                conn.execute(
+                    """
+                    DELETE FROM notification_logs
+                    WHERE id <= COALESCE(
+                        (SELECT id FROM notification_logs ORDER BY id DESC LIMIT 1 OFFSET ?),
+                        0
+                    )
+                    """,
+                    (max(50, int(max_notifications)),),
+                )
+        finally:
+            conn.close()
 
     def log_notification(
         self, channel: str, title: str, message: str, priority: str, status: str, error: str = ""

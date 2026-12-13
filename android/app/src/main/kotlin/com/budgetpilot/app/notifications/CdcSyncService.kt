@@ -27,7 +27,10 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.time.LocalDate
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Network-aware Android ForegroundService (dataSync) that stays connected to the
@@ -113,7 +116,8 @@ class CdcSyncService : Service() {
 
     private val running = AtomicBoolean(false)
     private val reconnectRequested = AtomicBoolean(false)
-    private val sleepLock = Object()
+    private val sleepLock = ReentrantLock()
+    private val sleepCond = sleepLock.newCondition()
     private var workerThread: Thread? = null
     @Volatile
     private var activeConn: HttpURLConnection? = null
@@ -153,7 +157,7 @@ class CdcSyncService : Service() {
         running.set(false)
         unregisterNetworkMonitor()
         runCatching { activeConn?.disconnect() }
-        synchronized(sleepLock) { sleepLock.notifyAll() }
+        sleepLock.withLock { sleepCond.signalAll() }
         workerThread?.interrupt()
         _status.value = "Off"
         _remoteAgentTyping.value = false
@@ -210,14 +214,14 @@ class CdcSyncService : Service() {
         reconnectRequested.set(true)
         ServerClient.resetCache()
         runCatching { activeConn?.disconnect() }
-        synchronized(sleepLock) { sleepLock.notifyAll() }
+        sleepLock.withLock { sleepCond.signalAll() }
     }
 
     private fun waitBackoff(ms: Long) {
-        synchronized(sleepLock) {
+        sleepLock.withLock {
             if (!running.get() || reconnectRequested.get()) return
             try {
-                sleepLock.wait(ms)
+                sleepCond.await(ms, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
             }
         }

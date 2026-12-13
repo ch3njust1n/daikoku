@@ -439,11 +439,10 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                         }
                     }
 
-                    val encodedToken = URLEncoder.encode(token, "UTF-8")
                     try {
                         val res = ServerClient.request(
                             settings = s,
-                            pathWithQuery = "/api/sync/full?token=$encodedToken",
+                            pathWithQuery = "/api/sync/full",
                             method = "POST",
                             jsonBody = payload.toString(),
                             connectTimeoutMs = 6_000,
@@ -597,16 +596,8 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                 )
             )
             val s = db.getSettings()
-            val baseUrl = s.cdcServerUrl.trim().trimEnd('/')
-            if (baseUrl.isNotBlank()) {
+            if (s.cdcServerUrl.isNotBlank()) {
                 runCatching {
-                    val conn = (URL("$baseUrl/api/payoff-plan").openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        connectTimeout = 6_000
-                        readTimeout = 10_000
-                        doOutput = true
-                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                    }
                     val body = JSONObject().apply {
                         put("strategy", strategy)
                         put("use_budget_model", true)
@@ -614,9 +605,14 @@ class BudgetPilotViewModel(application: Application) : AndroidViewModel(applicat
                         put("est_rent", rent)
                         put("est_utilities", utilities)
                     }.toString()
-                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-                    conn.responseCode
-                    conn.disconnect()
+                    ServerClient.request(
+                        settings = s,
+                        pathWithQuery = "/api/payoff-plan",
+                        method = "POST",
+                        jsonBody = body,
+                        connectTimeoutMs = 6_000,
+                        readTimeoutMs = 10_000,
+                    )
                 }
             }
             val updated = db.buildSnapshot()
