@@ -546,6 +546,85 @@ class TestHTTPAPI(unittest.TestCase):
         self.assertEqual(code_del, 200)
         self.assertTrue(json.loads(raw_del)["deleted"])
 
+    def test_email_debt_payment_and_plaid_settlement_no_double_count(self):
+        from email_scraper import parse_card_alert_email
+
+        # 1. Parse real Chase scheduled payment email
+        p = parse_card_alert_email(
+            subject="Your credit card payment is scheduled",
+            body=(
+                "Payment scheduled Thank you for scheduling your credit card payment "
+                "Here are the details of your payment: Account Chase Sapphire Preferred Visa(...5238) "
+                "Amount $2,693.00 Payment authorized on Dec 16, 2026 Effective date Dec 16, 2026"
+            ),
+            sender="Chase <no.reply.alerts@chase.com>",
+            email_date="2026-12-16",
+        )
+        self.assertIsNotNone(p)
+        self.assertEqual(p["kind"], "debt_payment")
+        self.assertAlmostEqual(p["amount"], 2693.00, places=2)
+        self.assertEqual(p["card_last4"], "5238")
+        self.assertEqual(p["date"], "2026-12-16")
+
+        # 2. Real Chase statement-ready email must NOT parse as payment or grab minimum payment due ($539)
+        st = parse_card_alert_email(
+            subject="Your credit card statement is available",
+            body=(
+                "Statement ready Your credit card statement is available Account Chase Credit Card (...5238) "
+                "Due date 01/12/2027 Minimum payment due $539.00 Statement balance $16406.90 "
+                "Auto-pay enabled We'll pay the amount you scheduled from your account."
+            ),
+            sender="Chase <no.reply.alerts@chase.com>",
+            email_date="2026-12-16",
+        )
+        self.assertIsNotNone(st)
+        self.assertEqual(st["kind"], "balance")
+        self.assertAlmostEqual(st["balance"], 16406.90, places=2)
+
+        # 3. Record pending payment -> immediately lowers debt balance
+        debt = self.db.add_debt(
+            {"name": "Chase Sapphire (5238)", "category": "Credit Card", "balance": 16406.90, "apr": 26.99, "min_payment": 410.0}
+        )
+        pay1, created1 = self.db.record_pending_debt_payment(
+            debt_id=debt["id"],
+            amount=2693.00,
+            payment_date="2026-12-16",
+            card_last4="5238",
+            email_message_id="<chase-sched-1>",
+            notes="Email: Your credit card payment is scheduled",
+        )
+        self.assertTrue(created1)
+        self.assertEqual(pay1["status"], "pending")
+        cur_debt = next(d for d in self.db.list_debts() if d["id"] == debt["id"])
+        self.assertAlmostEqual(cur_debt["balance"], 13713.90, places=2)
+        self.assertAlmostEqual(cur_debt["plaid_balance"], 16406.90, places=2)
+
+        # 4. Duplicate confirmation email ("Payment posted") for same amount MUST NOT double-count
+        _, created2 = self.db.record_pending_debt_payment(
+            debt_id=debt["id"],
+            amount=2693.00,
+            payment_date="2026-12-17",
+            card_last4="5238",
+            email_message_id="<chase-posted-2>",
+            notes="Email: Thank you for your payment",
+        )
+        self.assertFalse(created2)
+        cur_debt = next(d for d in self.db.list_debts() if d["id"] == debt["id"])
+        self.assertAlmostEqual(cur_debt["balance"], 13713.90, places=2)
+
+        # 5. Plaid sync BEFORE settlement (stale balance $16,406.90) MUST preserve $13,713.90
+        updated_pre = self.db.reconcile_plaid_debt_balance(debt["id"], 16406.90)
+        self.assertAlmostEqual(updated_pre["balance"], 13713.90, places=2)
+        self.assertEqual(len(self.db.list_debt_payments(status="pending", debt_id=debt["id"])), 1)
+
+        # 6. Plaid sync AFTER settlement (balance dropped to $13,713.90 + negative tx) MUST settle with ZERO double-count
+        updated_post = self.db.reconcile_plaid_debt_balance(debt["id"], 13713.90)
+        self.assertAlmostEqual(updated_post["balance"], 13713.90, places=2)
+        self.assertEqual(len(self.db.list_debt_payments(status="pending", debt_id=debt["id"])), 0)
+        settled = self.db.list_debt_payments(status="settled", debt_id=debt["id"])
+        self.assertEqual(len(settled), 1)
+        self.assertAlmostEqual(settled[0]["amount"], 2693.00, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

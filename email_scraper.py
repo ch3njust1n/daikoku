@@ -21,9 +21,42 @@ from db import FinanceDB, infer_category
 AMOUNT_RE = re.compile(
     r"\$\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})|[0-9]+(?:\.[0-9]{2}))"
 )
+BALANCE_AMOUNT_RE = re.compile(
+    r"(?:statement|current|account|card)?\s*balance\s*(?:is|of|:)?\s*\$\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})|[0-9]+(?:\.[0-9]{2}))",
+    re.IGNORECASE,
+)
+PAYMENT_AMOUNT_RE = re.compile(
+    r"(?:amount|payment\s+(?:amount|of|for))\s*(?:is|:)?\s*\$\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})|[0-9]+(?:\.[0-9]{2}))",
+    re.IGNORECASE,
+)
+EFFECTIVE_DATE_RE = re.compile(
+    r"(?:effective\s+date|payment\s+date)\s*:?\s*([A-Z][a-z]{2,8}\s+\d{1,2},\s+\d{4})",
+    re.IGNORECASE,
+)
 CARD_LAST4_RE = re.compile(
     r"(?:ending\s+in|ending|acct\s*#?|account\s+ending\s+in|card\s+ending\s+in|\.\.\.|x{2,4})\s*(\d{4})\b",
     re.IGNORECASE,
+)
+
+PAYMENT_KEYWORDS = (
+    "payment is scheduled",
+    "payment scheduled",
+    "thank you for scheduling your credit card payment",
+    "thank you for scheduling your payment",
+    "thank you for your payment",
+    "payment received",
+    "payment posted",
+    "payment confirmation",
+    "we received your payment",
+    "payment authorized on",
+    "your payment of $",
+)
+
+STATEMENT_KEYWORDS = (
+    "statement is available",
+    "statement is ready",
+    "statement ready",
+    "minimum payment due",
 )
 
 PURCHASE_PATTERNS = (
@@ -40,6 +73,7 @@ BALANCE_KEYWORDS = (
     "account balance",
     "statement balance",
     "statement is ready",
+    "statement is available",
     "statement ready",
     "balance is $",
     "balance is ",
@@ -54,9 +88,6 @@ BALANCE_KEYWORDS = (
 )
 
 NON_PURCHASE_KEYWORDS = (
-    "payment received",
-    "payment posted",
-    "thank you for your payment",
     "autopay",
     "direct deposit",
     "refund",
@@ -160,17 +191,45 @@ def parse_card_alert_email(
     tx_date = (email_date or date.today().isoformat())[:10]
 
     subj_lower = subj.lower()
+    is_statement_email = any(kw in lower for kw in STATEMENT_KEYWORDS)
+    is_payment_email = (not is_statement_email) and any(kw in lower for kw in PAYMENT_KEYWORDS)
     is_balance_subject = any(kw in subj_lower for kw in BALANCE_KEYWORDS) or "balance" in subj_lower
     is_balance_body = any(kw in lower for kw in BALANCE_KEYWORDS)
     is_non_purchase = any(kw in lower for kw in NON_PURCHASE_KEYWORDS)
     is_explicit_purchase = any(pat.search(combined) for pat in PURCHASE_PATTERNS)
 
-    # 1. Daily balance / statement emails NEVER count as spending
+    # 1. Credit card / loan payment confirmation emails -> reduce debt balance immediately (reconciled later with Plaid!)
+    if is_payment_email:
+        pay_m = PAYMENT_AMOUNT_RE.search(combined)
+        pay_amt = round(float(pay_m.group(1).replace(",", "")), 2) if pay_m else amount
+        eff_date = tx_date
+        eff_m = EFFECTIVE_DATE_RE.search(combined)
+        if eff_m:
+            for fmt in ("%b %d, %Y", "%B %d, %Y"):
+                try:
+                    eff_date = datetime.strptime(eff_m.group(1).strip(), fmt).date().isoformat()
+                    break
+                except ValueError:
+                    pass
+        if pay_amt > 0:
+            return {
+                "kind": "debt_payment",
+                "date": eff_date,
+                "amount": pay_amt,
+                "card_last4": card_last4,
+                "is_nelnet": "nelnet" in lower,
+                "sender": sender,
+                "subject": subj[:140],
+            }
+
+    # 2. Daily balance / statement emails NEVER count as spending
     if is_balance_subject or is_balance_body:
+        bal_m = BALANCE_AMOUNT_RE.search(combined)
+        bal_amt = round(float(bal_m.group(1).replace(",", "")), 2) if bal_m else amount
         return {
             "kind": "balance",
             "date": tx_date,
-            "balance": amount,
+            "balance": bal_amt,
             "card_last4": card_last4,
             "sender": sender,
             "subject": subj[:140],
@@ -219,7 +278,7 @@ def sync_imap_mailbox(
     lookback_days = max(1, min(30, int(settings.get("email_lookback_days") or "7")))
     sender_filters = [
         s.strip().lower()
-        for s in (settings.get("email_sender_filter") or "chase,amex,americanexpress,capitalone,citi,discover,bankofamerica,wellsfargo,alerts").split(",")
+        for s in (settings.get("email_sender_filter") or "chase,nelnet,amex,americanexpress,capitalone,citi,discover,bankofamerica,wellsfargo,alerts").split(",")
         if s.strip()
     ]
 
@@ -230,12 +289,14 @@ def sync_imap_mailbox(
             "checked": 0,
             "new_transactions": 0,
             "balance_updates": 0,
+            "debt_payments": 0,
         }
 
     since_str = (date.today() - timedelta(days=lookback_days)).strftime("%d-%b-%Y")
     checked = 0
     new_txs: List[Dict[str, Any]] = []
     balance_updates: List[Dict[str, Any]] = []
+    debt_payments_recorded: List[Dict[str, Any]] = []
 
     mail: Optional[imaplib.IMAP4_SSL] = None
     try:
@@ -328,13 +389,60 @@ def sync_imap_mailbox(
                     snap = build_snapshot_fn()
                     dispatch_alert_fn(db, tx, snap["analytics"])
 
+            elif parsed["kind"] == "debt_payment":
+                matched_debt = None
+                debts_now = db.list_debts()
+                if parsed.get("card_last4"):
+                    for d in debts_now:
+                        if parsed["card_last4"] in d["name"]:
+                            matched_debt = d
+                            break
+                if matched_debt is not None:
+                    pay_row, created_new = db.record_pending_debt_payment(
+                        debt_id=int(matched_debt["id"]),
+                        amount=float(parsed["amount"]),
+                        payment_date=parsed["date"],
+                        card_last4=parsed.get("card_last4") or "",
+                        source="email",
+                        email_message_id=raw_mid,
+                        notes=f"Email: {parsed.get('subject') or subject[:100]}",
+                    )
+                    db.mark_email_processed(
+                        raw_mid,
+                        subject=subject[:180],
+                        sender=sender[:120],
+                        kind="debt_payment" if created_new else "debt_payment_dedup",
+                        parsed_summary=(
+                            f"Payment -${parsed['amount']:.2f} on {matched_debt['name']}"
+                            + ("" if created_new else " (already recorded)")
+                        ),
+                    )
+                    if created_new and pay_row:
+                        debt_payments_recorded.append(
+                            {
+                                "id": pay_row["id"],
+                                "debt_name": matched_debt["name"],
+                                "amount": parsed["amount"],
+                                "date": parsed["date"],
+                                "status": "pending",
+                            }
+                        )
+                else:
+                    db.mark_email_processed(
+                        raw_mid,
+                        subject=subject[:180],
+                        sender=sender[:120],
+                        kind="debt_payment_unmatched",
+                        parsed_summary=f"Payment ${parsed['amount']:.2f} (card {parsed.get('card_last4') or 'N/A'} unmatched)",
+                    )
+
             elif parsed["kind"] == "balance":
-                # If a debt account name contains the card's last 4 digits, auto-update its balance!
+                # Reconcile balance alert email cleanly (never overwrites newer pending payments!)
                 matched_debt = None
                 if parsed["card_last4"]:
                     for d in db.list_debts():
                         if parsed["card_last4"] in d["name"]:
-                            matched_debt = db.update_debt(d["id"], {"balance": parsed["balance"]})
+                            matched_debt = db.reconcile_plaid_debt_balance(int(d["id"]), float(parsed["balance"]))
                             break
                 db.mark_email_processed(
                     raw_mid,
@@ -356,6 +464,8 @@ def sync_imap_mailbox(
             "checked": checked,
             "new_transactions": len(new_txs),
             "balance_updates": len(balance_updates),
+            "debt_payments": len(debt_payments_recorded),
+            "payments": debt_payments_recorded,
             "transactions": new_txs,
             "balances": balance_updates,
         }

@@ -249,6 +249,7 @@ def _sync_single_item(
             if l.get("minimum_payment_amount"):
                 min_map[aid] = float(l["minimum_payment_amount"])
 
+    debt_id_by_acct: Dict[str, int] = {}
     bal_resp, bal_err = _post_plaid(env, "/accounts/balance/get", auth)
     if bal_resp:
         existing_debts = db.list_debts()
@@ -284,9 +285,17 @@ def _sync_single_item(
                 None,
             )
             if match:
-                db.update_debt(match["id"], {"category": cat, "balance": bal, "apr": apr, "min_payment": min_pay})
+                updated_d = db.reconcile_plaid_debt_balance(
+                    int(match["id"]),
+                    bal,
+                    category=cat,
+                    apr=apr,
+                    min_payment=min_pay,
+                )
+                if aid and updated_d:
+                    debt_id_by_acct[aid] = int(updated_d["id"])
             elif bal > 0.01:
-                db.add_debt(
+                created_d = db.add_debt(
                     {
                         "name": display_name,
                         "category": cat,
@@ -295,6 +304,8 @@ def _sync_single_item(
                         "min_payment": min_pay,
                     }
                 )
+                if aid and created_d:
+                    debt_id_by_acct[aid] = int(created_d["id"])
             accounts_synced += 1
     elif bal_err:
         errors.append(f"{inst_name}: {bal_err}")
@@ -320,12 +331,39 @@ def _sync_single_item(
                 if tx_id and db.is_email_processed(dedup):
                     continue
                 amt = float(tx.get("amount") or 0.0)
-                if amt <= 0.01:
-                    continue
                 merchant = (tx.get("merchant_name") or tx.get("name") or "Purchase")[:80]
                 pfc = (tx.get("personal_finance_category") or {}).get("primary") or ""
-                cat = _map_category(pfc, merchant)
                 tx_date = (tx.get("date") or date.today().isoformat())[:10]
+
+                # Negative amount on a credit/loan account = payment credit -> settle matching pending email payment!
+                if amt < -0.01:
+                    tx_aid = tx.get("account_id") or ""
+                    low_m = merchant.lower()
+                    is_payment_credit = (
+                        pfc.upper() in ("LOAN_PAYMENTS", "TRANSFER_IN")
+                        or any(k in low_m for k in ("payment", "autopay", "thank you"))
+                    )
+                    if is_payment_credit and tx_aid in debt_id_by_acct and not bool(tx.get("pending")):
+                        db.reconcile_plaid_payment_tx(
+                            debt_id=debt_id_by_acct[tx_aid],
+                            amount=abs(amt),
+                            payment_date=tx_date,
+                            plaid_tx_id=tx_id,
+                            merchant=merchant,
+                        )
+                        if tx_id:
+                            db.mark_email_processed(
+                                dedup,
+                                merchant,
+                                "plaid",
+                                "debt_payment_settled",
+                                f"Settled payment ${abs(amt):.2f}",
+                            )
+                    continue
+
+                if amt <= 0.01:
+                    continue
+                cat = _map_category(pfc, merchant)
                 _, reconciled = db.reconcile_or_add_plaid_transaction(
                     {
                         "date": tx_date,

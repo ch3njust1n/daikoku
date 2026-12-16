@@ -992,58 +992,147 @@ fun ForecastSectionContent(
             if (fc.accounts.isEmpty()) {
                 Text("No active debts — you're debt-free!", style = MaterialTheme.typography.bodyMedium, color = InkSecondary)
             } else {
+                var nelnetExpanded by remember { mutableStateOf(false) }
                 val maxMo = max(1, fc.accounts.maxOf { it.paidOffMonth ?: 1 })
-                fc.accounts.forEachIndexed { idx, a ->
+                val nelnetLoans = fc.accounts.filter {
+                    it.category.equals("Student Loan", ignoreCase = true) ||
+                        it.name.contains("nelnet", ignoreCase = true)
+                }
+                val otherAccounts = fc.accounts.filterNot {
+                    it.category.equals("Student Loan", ignoreCase = true) ||
+                        it.name.contains("nelnet", ignoreCase = true)
+                }
+
+                // Chronological rows: individual non-Nelnet accounts + 1 collapsible Nelnet total row
+                val displayItems = mutableListOf<Pair<Int, Any>>()
+                otherAccounts.forEach { a -> displayItems += (a.paidOffMonth ?: 9999) to a }
+                if (nelnetLoans.size == 1) {
+                    val only = nelnetLoans.first()
+                    displayItems += (only.paidOffMonth ?: 9999) to only
+                } else if (nelnetLoans.size > 1) {
+                    val lastMo = if (nelnetLoans.any { it.paidOffMonth == null }) 9999 else nelnetLoans.maxOf { it.paidOffMonth ?: 0 }
+                    displayItems += lastMo to nelnetLoans
+                }
+                displayItems.sortBy { it.first }
+
+                displayItems.forEachIndexed { idx, (_, item) ->
                     if (idx > 0) HorizontalDivider(color = BorderHairline, modifier = Modifier.padding(vertical = 10.dp))
-                    val frac = ((a.paidOffMonth ?: maxMo).toFloat() / maxMo).coerceIn(0.06f, 1f)
-                    val isTarget = a.monthlyPayNow > a.minPayment + 1.0
-                    Column(Modifier.fillMaxWidth()) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(a.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = InkPrimary)
-                                Text(
-                                    "${fmtMoney(a.initialBalance, 2)} • ${"%.2f".format(a.apr)}% APR",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (a.apr >= 20.0) AlertRed else InkSecondary,
+                    if (item is MobileAccountPayoff) {
+                        PayoffAccountRow(
+                            a = item,
+                            maxMo = maxMo,
+                            onDeleteDebt = onDeleteDebt,
+                        )
+                    } else {
+                        @Suppress("UNCHECKED_CAST")
+                        val group = item as List<MobileAccountPayoff>
+                        val totalBal = group.sumOf { it.initialBalance }
+                        val weightedApr = if (totalBal > 0.0) group.sumOf { it.initialBalance * it.apr } / totalBal else 0.0
+                        val totalPay = group.sumOf { it.monthlyPayNow }
+                        val totalMin = group.sumOf { it.minPayment }
+                        val totalInt = group.sumOf { it.totalInterest }
+                        val isTarget = totalPay > totalMin + 1.0
+                        val hasNullMo = group.any { it.paidOffMonth == null }
+                        val lastLoan = group.maxByOrNull { it.paidOffMonth ?: 9999 }
+                        val finalMo = if (hasNullMo) null else lastLoan?.paidOffMonth
+                        val finalDate = if (hasNullMo) ">30 yrs" else (lastLoan?.paidOffDate ?: "—")
+                        val frac = ((finalMo ?: maxMo).toFloat() / maxMo).coerceIn(0.06f, 1f)
+
+                        Column(Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { nelnetExpanded = !nelnetExpanded }
+                                    .padding(vertical = 2.dp),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                "Nelnet Student Loans",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = InkPrimary,
+                                            )
+                                            Text(
+                                                "${group.size} loans ${if (nelnetExpanded) "▴" else "▾"}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = BrandGreen,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                        Text(
+                                            "${fmtMoney(totalBal, 2)} • ${"%.2f".format(weightedApr)}% avg APR",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = InkSecondary,
+                                        )
+                                    }
+                                    Text(
+                                        finalDate,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF34D399),
+                                    )
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(
+                                        "Pay ${fmtMoney(totalPay)}/mo${if (isTarget) " (combined)" else " (combined min)"}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isTarget) BrandGreen else InkSecondary,
+                                        fontWeight = if (isTarget) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                    Text(
+                                        "${finalMo ?: "—"} mo • ${fmtMoney(totalInt)} interest",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color(0xFFFBBF24),
+                                    )
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                LinearProgressIndicator(
+                                    progress = { frac },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(99.dp)),
+                                    color = BrandGreen,
+                                    trackColor = SurfaceTint,
                                 )
                             }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(a.paidOffDate, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, color = Color(0xFF34D399))
-                                if (onDeleteDebt != null) {
-                                    IconButton(onClick = { onDeleteDebt(a.id) }, modifier = Modifier.size(30.dp)) {
-                                        Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = InkSecondary, modifier = Modifier.size(16.dp))
+
+                            AnimatedVisibility(visible = nelnetExpanded) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 10.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(SurfaceTint)
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                ) {
+                                    group.forEachIndexed { subIdx, loan ->
+                                        if (subIdx > 0) {
+                                            HorizontalDivider(
+                                                color = BorderHairline,
+                                                modifier = Modifier.padding(vertical = 8.dp),
+                                            )
+                                        }
+                                        PayoffAccountRow(
+                                            a = loan,
+                                            maxMo = maxMo,
+                                            onDeleteDebt = onDeleteDebt,
+                                        )
                                     }
                                 }
                             }
                         }
-                        Spacer(Modifier.height(4.dp))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(
-                                "Pay ${fmtMoney(a.monthlyPayNow)}/mo${if (isTarget) " (target)" else " (min)"}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (isTarget) BrandGreen else InkSecondary,
-                                fontWeight = if (isTarget) FontWeight.SemiBold else FontWeight.Normal,
-                            )
-                            Text(
-                                "${a.paidOffMonth ?: "—"} mo • ${fmtMoney(a.totalInterest)} interest",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFFFBBF24),
-                            )
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        LinearProgressIndicator(
-                            progress = { frac },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(99.dp)),
-                            color = if (a.apr >= 20.0) AlertRed else BrandGreen,
-                            trackColor = SurfaceTint,
-                        )
                     }
                 }
             }
@@ -1677,5 +1766,63 @@ private fun FanLegend(label: String, color: Color) {
         Box(Modifier.size(8.dp).clip(CircleShape).background(color))
         Spacer(Modifier.width(5.dp))
         Text(label, style = MaterialTheme.typography.labelSmall, color = InkSecondary)
+    }
+}
+
+@Composable
+private fun PayoffAccountRow(
+    a: MobileAccountPayoff,
+    maxMo: Int,
+    onDeleteDebt: ((Long) -> Unit)?,
+) {
+    val frac = ((a.paidOffMonth ?: maxMo).toFloat() / maxMo).coerceIn(0.06f, 1f)
+    val isTarget = a.monthlyPayNow > a.minPayment + 1.0
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(a.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = InkPrimary)
+                Text(
+                    "${fmtMoney(a.initialBalance, 2)} • ${"%.2f".format(a.apr)}% APR",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (a.apr >= 20.0) AlertRed else InkSecondary,
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(a.paidOffDate, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, color = Color(0xFF34D399))
+                if (onDeleteDebt != null) {
+                    IconButton(onClick = { onDeleteDebt(a.id) }, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = InkSecondary, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(
+                "Pay ${fmtMoney(a.monthlyPayNow)}/mo${if (isTarget) " (target)" else " (min)"}",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (isTarget) BrandGreen else InkSecondary,
+                fontWeight = if (isTarget) FontWeight.SemiBold else FontWeight.Normal,
+            )
+            Text(
+                "${a.paidOffMonth ?: "—"} mo • ${fmtMoney(a.totalInterest)} interest",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFFFBBF24),
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        LinearProgressIndicator(
+            progress = { frac },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(5.dp)
+                .clip(RoundedCornerShape(99.dp)),
+            color = if (a.apr >= 20.0) AlertRed else BrandGreen,
+            trackColor = SurfaceTint,
+        )
     }
 }

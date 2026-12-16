@@ -489,10 +489,32 @@ class FinanceDB:
                     VALUES ('chat_threads', 'DELETE', CAST(OLD.id AS TEXT), json_object('id', OLD.id));
                 END;
 
+                CREATE TABLE IF NOT EXISTS debt_payments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    debt_id INTEGER NOT NULL,
+                    card_last4 TEXT NOT NULL DEFAULT '',
+                    amount REAL NOT NULL,
+                    payment_date TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    source TEXT NOT NULL DEFAULT 'email',
+                    email_message_id TEXT NOT NULL DEFAULT '',
+                    plaid_tx_id TEXT NOT NULL DEFAULT '',
+                    pre_payment_balance REAL NOT NULL DEFAULT 0.0,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    settled_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_debt_payments_debt_status ON debt_payments(debt_id, status);
                 CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_actions(status);
                 CREATE INDEX IF NOT EXISTS idx_tx_date_amt ON transactions(date, amount);
                 """
             )
+
+            # Auto-migrate debts.plaid_balance (stores raw Plaid-reported balance separately from pending-adjusted balance)
+            debt_cols = {r["name"] for r in conn.execute("PRAGMA table_info(debts)").fetchall()}
+            if "plaid_balance" not in debt_cols:
+                conn.execute("ALTER TABLE debts ADD COLUMN plaid_balance REAL")
 
             # Auto-migrate chat_messages.artifacts_json & chat_messages.thread_id
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(chat_messages)").fetchall()}
@@ -792,7 +814,7 @@ class FinanceDB:
             return dict(row)
 
     def update_debt(self, debt_id: int, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        allowed = {"name", "category", "balance", "apr", "min_payment", "due_day"}
+        allowed = {"name", "category", "balance", "plaid_balance", "apr", "min_payment", "due_day"}
         updates = {k: v for k, v in data.items() if k in allowed}
         if not updates:
             return None
@@ -805,8 +827,295 @@ class FinanceDB:
 
     def delete_debt(self, debt_id: int) -> bool:
         with self._connect() as conn:
+            conn.execute("DELETE FROM debt_payments WHERE debt_id = ?", (debt_id,))
             cur = conn.execute("DELETE FROM debts WHERE id = ?", (debt_id,))
             return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Debt Payments & Pending-vs-Settled Reconciliation (Zero Double-Count)
+    # ------------------------------------------------------------------
+    def list_debt_payments(
+        self,
+        limit: int = 40,
+        status: Optional[str] = None,
+        debt_id: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if status:
+            clauses.append("p.status = ?")
+            params.append(status)
+        if debt_id is not None:
+            clauses.append("p.debt_id = ?")
+            params.append(int(debt_id))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT p.*, COALESCE(d.name, '') AS debt_name
+                FROM debt_payments p
+                LEFT JOIN debts d ON d.id = p.debt_id
+                {where}
+                ORDER BY p.payment_date DESC, p.id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def record_pending_debt_payment(
+        self,
+        debt_id: int,
+        amount: float,
+        payment_date: str,
+        card_last4: str = "",
+        source: str = "email",
+        email_message_id: str = "",
+        notes: str = "",
+    ) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """Record a debt payment immediately (e.g. from Chase email) without ever double-counting.
+
+        Returns (payment_row, created_new).
+        - Deduplicates by email_message_id AND by (debt_id, amount ±$0.05, date ±7 days)
+          so 'Payment scheduled' + 'Payment posted' emails or already-settled Plaid payments
+          never subtract twice.
+        - Stores raw plaid_balance on debts and sets effective balance = max(0, plaid_balance - pending_sum).
+        """
+        amt = round(abs(float(amount or 0.0)), 2)
+        if amt <= 0.01:
+            return None, False
+        pdate = str(payment_date or date.today().isoformat())[:10]
+        try:
+            dt = date.fromisoformat(pdate)
+        except Exception:
+            dt = date.today()
+            pdate = dt.isoformat()
+        lo = (dt - timedelta(days=7)).isoformat()
+        hi = (dt + timedelta(days=7)).isoformat()
+        now = datetime.now().isoformat(timespec="seconds")
+
+        with self._connect() as conn:
+            debt = conn.execute("SELECT * FROM debts WHERE id = ?", (int(debt_id),)).fetchone()
+            if not debt:
+                return None, False
+
+            if email_message_id:
+                existing_mid = conn.execute(
+                    "SELECT * FROM debt_payments WHERE email_message_id = ? LIMIT 1",
+                    (email_message_id,),
+                ).fetchone()
+                if existing_mid:
+                    return dict(existing_mid), False
+
+            # Dedup against ANY pending or settled payment of the same amount on this debt within ±7 days
+            existing_dup = conn.execute(
+                """
+                SELECT * FROM debt_payments
+                WHERE debt_id = ? AND ABS(amount - ?) <= 0.05 AND payment_date BETWEEN ? AND ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (int(debt_id), amt, lo, hi),
+            ).fetchone()
+            if existing_dup:
+                return dict(existing_dup), False
+
+            raw_plaid = debt["plaid_balance"]
+            if raw_plaid is None:
+                # First pending payment since last Plaid sync: snapshot current balance as raw Plaid baseline
+                raw_plaid = float(debt["balance"] or 0.0)
+                conn.execute("UPDATE debts SET plaid_balance = ? WHERE id = ?", (round(raw_plaid, 2), int(debt_id)))
+            else:
+                raw_plaid = float(raw_plaid)
+
+            cur = conn.execute(
+                """
+                INSERT INTO debt_payments (
+                    debt_id, card_last4, amount, payment_date, status, source,
+                    email_message_id, plaid_tx_id, pre_payment_balance, notes, created_at, settled_at
+                ) VALUES (?, ?, ?, ?, 'pending', ?, ?, '', ?, ?, ?, '')
+                """,
+                (
+                    int(debt_id),
+                    card_last4[:8],
+                    amt,
+                    pdate,
+                    source,
+                    email_message_id[:200],
+                    round(raw_plaid, 2),
+                    notes[:240],
+                    now,
+                ),
+            )
+            pending_sum = float(
+                conn.execute(
+                    "SELECT COALESCE(SUM(amount), 0.0) AS s FROM debt_payments WHERE debt_id = ? AND status = 'pending'",
+                    (int(debt_id),),
+                ).fetchone()["s"]
+                or 0.0
+            )
+            eff_bal = round(max(0.0, raw_plaid - pending_sum), 2)
+            conn.execute("UPDATE debts SET balance = ? WHERE id = ?", (eff_bal, int(debt_id)))
+            conn.execute(
+                "INSERT INTO cdc_events (table_name, op, record_id, payload_json) VALUES ('debt_payments', 'INSERT', ?, ?)",
+                (str(cur.lastrowid), json.dumps({"debt_id": int(debt_id), "amount": amt, "status": "pending"})),
+            )
+            row = conn.execute("SELECT * FROM debt_payments WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row), True
+
+    def reconcile_plaid_debt_balance(
+        self,
+        debt_id: int,
+        plaid_bal: float,
+        category: Optional[str] = None,
+        apr: Optional[float] = None,
+        min_payment: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Update a debt from Plaid/API balance while reconciling any pending email payments.
+
+        - If Plaid's balance has NOT yet dropped by the pending payment amount, preserves the
+          pending deduction so hourly Plaid syncs never erase an in-flight payment.
+        - Once Plaid's balance drops to reflect the payment (or >10 days pass), marks the pending
+          payment as 'settled' so it is NEVER double-counted.
+        """
+        raw_bal = round(max(0.0, float(plaid_bal or 0.0)), 2)
+        now = datetime.now().isoformat(timespec="seconds")
+        expire_cutoff = (date.today() - timedelta(days=10)).isoformat()
+
+        with self._connect() as conn:
+            debt = conn.execute("SELECT * FROM debts WHERE id = ?", (int(debt_id),)).fetchone()
+            if not debt:
+                return None
+
+            pending_rows = conn.execute(
+                "SELECT * FROM debt_payments WHERE debt_id = ? AND status = 'pending' ORDER BY payment_date ASC, id ASC",
+                (int(debt_id),),
+            ).fetchall()
+
+            # 1. Auto-settle stale pending payments older than 10 days
+            active_pending = []
+            for p in pending_rows:
+                if str(p["payment_date"] or "") < expire_cutoff:
+                    conn.execute(
+                        "UPDATE debt_payments SET status = 'settled', settled_at = ?, notes = notes || ' • Expired/settled' WHERE id = ?",
+                        (now, int(p["id"])),
+                    )
+                else:
+                    active_pending.append(p)
+
+            # 2. Check if Plaid's new raw balance has dropped enough to absorb pending payment(s)
+            if active_pending:
+                baseline = max(float(p["pre_payment_balance"] or 0.0) for p in active_pending)
+                remaining_drop = max(0.0, baseline - raw_bal)
+                still_pending_sum = 0.0
+                for p in active_pending:
+                    p_amt = float(p["amount"] or 0.0)
+                    # Allow up to 15% new purchases accrued on the card while the payment settled
+                    if remaining_drop >= p_amt * 0.85 and p_amt > 0.0:
+                        conn.execute(
+                            "UPDATE debt_payments SET status = 'settled', settled_at = ?, notes = notes || ' • Settled via Plaid' WHERE id = ?",
+                            (now, int(p["id"])),
+                        )
+                        remaining_drop = max(0.0, remaining_drop - p_amt)
+                    else:
+                        still_pending_sum += p_amt
+            else:
+                still_pending_sum = 0.0
+
+            eff_bal = round(max(0.0, raw_bal - still_pending_sum), 2)
+            updates: Dict[str, Any] = {"plaid_balance": raw_bal, "balance": eff_bal}
+            if category is not None:
+                updates["category"] = category
+            if apr is not None:
+                updates["apr"] = apr
+            if min_payment is not None:
+                updates["min_payment"] = min_payment
+
+            set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+            conn.execute(f"UPDATE debts SET {set_clause} WHERE id = ?", list(updates.values()) + [int(debt_id)])
+            row = conn.execute("SELECT * FROM debts WHERE id = ?", (int(debt_id),)).fetchone()
+            return dict(row) if row else None
+
+    def reconcile_plaid_payment_tx(
+        self,
+        debt_id: int,
+        amount: float,
+        payment_date: str,
+        plaid_tx_id: str,
+        merchant: str = "Card Payment",
+    ) -> bool:
+        """Reconcile a posted payment credit from Plaid /transactions/sync with pending email payments."""
+        amt = round(abs(float(amount or 0.0)), 2)
+        if amt <= 0.01:
+            return False
+        pdate = str(payment_date or date.today().isoformat())[:10]
+        try:
+            dt = date.fromisoformat(pdate)
+        except Exception:
+            dt = date.today()
+            pdate = dt.isoformat()
+        lo = (dt - timedelta(days=10)).isoformat()
+        hi = (dt + timedelta(days=10)).isoformat()
+        now = datetime.now().isoformat(timespec="seconds")
+
+        with self._connect() as conn:
+            if plaid_tx_id:
+                seen = conn.execute(
+                    "SELECT id FROM debt_payments WHERE plaid_tx_id = ? LIMIT 1",
+                    (plaid_tx_id,),
+                ).fetchone()
+                if seen:
+                    return False
+
+            # Match existing pending email payment of the same amount within ±10 days
+            pend = conn.execute(
+                """
+                SELECT * FROM debt_payments
+                WHERE debt_id = ? AND status = 'pending' AND ABS(amount - ?) <= 0.05
+                  AND payment_date BETWEEN ? AND ?
+                ORDER BY id ASC LIMIT 1
+                """,
+                (int(debt_id), amt, lo, hi),
+            ).fetchone()
+            if pend:
+                conn.execute(
+                    """
+                    UPDATE debt_payments
+                    SET status = 'settled', plaid_tx_id = ?, settled_at = ?,
+                        notes = CASE WHEN notes = '' THEN ? ELSE notes || ' • Matched Plaid tx' END
+                    WHERE id = ?
+                    """,
+                    (plaid_tx_id[:120], now, merchant[:120], int(pend["id"])),
+                )
+                # Recompute effective balance from plaid_balance minus any OTHER still-pending payments
+                debt = conn.execute("SELECT balance, plaid_balance FROM debts WHERE id = ?", (int(debt_id),)).fetchone()
+                if debt and debt["plaid_balance"] is not None:
+                    other_pending = float(
+                        conn.execute(
+                            "SELECT COALESCE(SUM(amount), 0.0) AS s FROM debt_payments WHERE debt_id = ? AND status = 'pending'",
+                            (int(debt_id),),
+                        ).fetchone()["s"]
+                        or 0.0
+                    )
+                    # Only raise/adjust if plaid_balance already reflects the drop (prevent brief bounce-back if tx posted before balance refreshed)
+                    raw_plaid = float(debt["plaid_balance"])
+                    pre_bal = float(pend["pre_payment_balance"] or raw_plaid)
+                    if raw_plaid <= pre_bal - amt * 0.5:
+                        eff_bal = round(max(0.0, raw_plaid - other_pending), 2)
+                        conn.execute("UPDATE debts SET balance = ? WHERE id = ?", (eff_bal, int(debt_id)))
+                return True
+
+            # No matching pending email payment -> record settled Plaid payment history (balance already reflects it)
+            conn.execute(
+                """
+                INSERT INTO debt_payments (
+                    debt_id, card_last4, amount, payment_date, status, source,
+                    email_message_id, plaid_tx_id, pre_payment_balance, notes, created_at, settled_at
+                ) VALUES (?, '', ?, ?, 'settled', 'plaid', '', ?, 0.0, ?, ?, ?)
+                """,
+                (int(debt_id), amt, pdate, plaid_tx_id[:120], merchant[:160], now, now),
+            )
+            return True
 
     # ------------------------------------------------------------------
     # Budgets

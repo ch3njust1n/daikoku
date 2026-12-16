@@ -429,6 +429,8 @@ def build_full_snapshot(db: FinanceDB, server_port: int = 8765) -> Dict[str, Any
         "paycheck": paycheck,
         "rent": rent,
         "debts": debts,
+        "debt_payments": db.list_debt_payments(limit=30),
+        "pending_debt_payments": db.list_debt_payments(limit=20, status="pending"),
         "investments": db.list_investments(),
         "payoff_plan": payoff_plan,
         "plaid_items": [

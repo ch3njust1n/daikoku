@@ -34,6 +34,7 @@
       real_dollars: true,
     },
     addingDebt: false,
+    nelnetExpanded: false,
     busy: false,
     expandedToolKey: null,
     replyingTo: null,
@@ -325,7 +326,7 @@
             if (typeof chat.agent_typing === "boolean") state.remoteAgentTyping = chat.agent_typing;
             rerenderAgentPreservingInput();
           } catch (_) {}
-        } else if (["transactions", "debts", "budgets", "investments", "weekly_reports", "payoff_plan", "profile"].includes(ev.table_name)) {
+        } else if (["transactions", "debts", "debt_payments", "budgets", "investments", "weekly_reports", "payoff_plan", "profile"].includes(ev.table_name)) {
           try {
             state.snap = await api("/api/dashboard");
             if (ev.table_name === "payoff_plan" && state.snap.payoff_plan) {
@@ -853,6 +854,12 @@
               const eqShares = Number(sp.equity_shares || 0);
               const eqPrice = Number(sp.equity_share_price || 0);
               const equityVal = Math.max(0, eqShares * eqPrice);
+              const pendingPays = snap.pending_debt_payments || [];
+              const pendingHtml = pendingPays.length
+                ? `<div style="margin-top:10px;padding:8px 10px;border-radius:10px;background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.28);font-size:12px;color:#34d399;">
+                    Pending payment reflected (awaiting Plaid settlement): ${pendingPays.map((pp) => `<strong>-${fmtMoney(pp.amount, 2)}</strong> ${esc(pp.debt_name || pp.card_last4)}`).join(" • ")}
+                  </div>`
+                : "";
               return `
             <div class="rm-budget-row"><div style="flex:1;font-weight:500;">Credit Cards</div><div class="num" style="font-weight:600;color:#fb7185;">${fmtMoney(totalCards)}</div></div>
             <div class="rm-budget-row"><div style="flex:1;font-weight:500;">Student Loans (Nelnet)</div><div class="num" style="font-weight:600;">${fmtMoney(totalLoans)}</div></div>
@@ -862,7 +869,7 @@
             <div class="rm-budget-row">
               <div style="flex:1;font-weight:600;">Net Worth</div>
               <div class="num" style="font-weight:700;">${fmtMoney(totalInv + equityVal - totalDebt)}</div>
-            </div>`;
+            </div>${pendingHtml}`;
             })()}
           </div>
 
@@ -1094,14 +1101,24 @@
     const acctPayoffs = fc.account_payoffs || [];
     const maxMo = Math.max(1, ...acctPayoffs.map((a) => a.paid_off_month || 1));
 
-    const accountRows = acctPayoffs.map((a) => {
+    const isNelnetLoan = (a) => {
+      const cat = String(a.category || "").toLowerCase();
+      const nm = String(a.name || "").toLowerCase();
+      return cat === "student loan" || nm.includes("nelnet");
+    };
+    const nelnetLoans = acctPayoffs.filter(isNelnetLoan);
+    const otherAccounts = acctPayoffs.filter((a) => !isNelnetLoan(a));
+
+    const renderSingleAccountRow = (a, isSubRow = false) => {
       const pct = a.paid_off_month != null ? Math.min(100, Math.max(6, Math.round((a.paid_off_month / maxMo) * 100))) : 100;
       const isCard = a.category === "Credit Card";
       const isTarget = Number(a.monthly_pay_now) > Number(a.min_payment) + 1;
+      const trStyle = isSubRow ? `style="background:rgba(107,138,255,0.045);"` : "";
+      const tdPad = isSubRow ? `style="padding-left:20px;border-left:2px solid rgba(107,138,255,0.5);"` : "";
       return `
-        <tr>
-          <td>
-            <div style="font-weight:600;color:#f8fafc;">${esc(a.name)}</div>
+        <tr ${trStyle}>
+          <td ${tdPad}>
+            <div style="font-weight:${isSubRow ? "500" : "600"};color:${isSubRow ? "#e2e8f0" : "#f8fafc"};font-size:${isSubRow ? "13px" : "14px"};">${esc(a.name)}</div>
             <div class="rm-muted" style="font-size:12px;">${fmtMoney(a.balance, 2)} • <span style="color:${a.apr >= 20 ? "#fb7185" : "#94a3b8"};">${a.apr}% APR</span></div>
             <div class="rm-bar-track" style="margin-top:6px;height:5px;">
               <div class="rm-bar-fill" style="width:${pct}%;background:${isCard ? "#fb7185" : "#6b8aff"};"></div>
@@ -1116,7 +1133,66 @@
           <td class="right num" style="color:#fbbf24;white-space:nowrap;">${fmtMoney(a.interest_paid)}</td>
         </tr>
       `;
-    }).join("");
+    };
+
+    const scheduleEntries = otherAccounts.map((a) => ({
+      sortMo: a.paid_off_month != null ? a.paid_off_month : 9999,
+      sortApr: Number(a.apr || 0),
+      html: renderSingleAccountRow(a, false),
+    }));
+
+    if (nelnetLoans.length === 1) {
+      const a = nelnetLoans[0];
+      scheduleEntries.push({
+        sortMo: a.paid_off_month != null ? a.paid_off_month : 9999,
+        sortApr: Number(a.apr || 0),
+        html: renderSingleAccountRow(a, false),
+      });
+    } else if (nelnetLoans.length > 1) {
+      const totBal = nelnetLoans.reduce((s, a) => s + Number(a.balance || 0), 0);
+      const wApr = totBal > 0 ? nelnetLoans.reduce((s, a) => s + Number(a.balance || 0) * Number(a.apr || 0), 0) / totBal : 0;
+      const totPay = nelnetLoans.reduce((s, a) => s + Number(a.monthly_pay_now || a.min_payment || 0), 0);
+      const totMin = nelnetLoans.reduce((s, a) => s + Number(a.min_payment || 0), 0);
+      const totInt = nelnetLoans.reduce((s, a) => s + Number(a.interest_paid || 0), 0);
+      const isTarget = totPay > totMin + 1;
+      const hasNullMo = nelnetLoans.some((a) => a.paid_off_month == null);
+      const lastLoan = nelnetLoans.reduce((best, a) => ((a.paid_off_month ?? 9999) >= (best.paid_off_month ?? 9999) ? a : best), nelnetLoans[0]);
+      const finalMo = hasNullMo ? null : lastLoan.paid_off_month;
+      const finalDate = hasNullMo ? ">30 yrs" : lastLoan.paid_off_date;
+      const pct = finalMo != null ? Math.min(100, Math.max(6, Math.round((finalMo / maxMo) * 100))) : 100;
+      const chevron = state.nelnetExpanded ? "▴" : "▾";
+      const subRows = state.nelnetExpanded ? nelnetLoans.map((a) => renderSingleAccountRow(a, true)).join("") : "";
+
+      scheduleEntries.push({
+        sortMo: finalMo != null ? finalMo : 9999,
+        sortApr: wApr,
+        html: `
+          <tr id="fc-nelnet-group-row" style="cursor:pointer;" title="Click to toggle individual Nelnet loan breakdown">
+            <td>
+              <div style="display:flex;align-items:center;gap:8px;font-weight:600;color:#f8fafc;">
+                <span>Nelnet Student Loans</span>
+                <span class="rm-badge" style="font-size:11px;padding:2px 7px;background:#1c2029;color:#94a3b8;">${nelnetLoans.length} loans ${chevron}</span>
+              </div>
+              <div class="rm-muted" style="font-size:12px;">${fmtMoney(totBal, 2)} • ${wApr.toFixed(2)}% avg APR</div>
+              <div class="rm-bar-track" style="margin-top:6px;height:5px;">
+                <div class="rm-bar-fill" style="width:${pct}%;background:#6b8aff;"></div>
+              </div>
+            </td>
+            <td class="right num" style="white-space:nowrap;">
+              <div style="font-weight:700;color:${isTarget ? "#6b8aff" : "#f8fafc"};">${fmtMoney(totPay)}/mo</div>
+              <div class="rm-muted" style="font-size:11px;">${isTarget ? "Combined target" : "Combined min"}</div>
+            </td>
+            <td class="right num" style="font-weight:700;color:#34d399;white-space:nowrap;">${esc(finalDate)}</td>
+            <td class="right num rm-muted" style="white-space:nowrap;">${finalMo != null ? `${finalMo} mo` : "—"}</td>
+            <td class="right num" style="color:#fbbf24;white-space:nowrap;">${fmtMoney(totInt)}</td>
+          </tr>
+          ${subRows}
+        `,
+      });
+    }
+
+    scheduleEntries.sort((a, b) => (a.sortMo - b.sortMo) || (b.sortApr - a.sortApr));
+    const accountRows = scheduleEntries.map((e) => e.html).join("");
 
     return `
             <!-- Gaussian Process Debt & Wealth Optimization Chart -->
@@ -1209,6 +1285,10 @@
       state.forecastChartMode = b.dataset.gpMode;
       patchForecastInPlace(state.forecast);
     }));
+    document.getElementById("fc-nelnet-group-row")?.addEventListener("click", () => {
+      state.nelnetExpanded = !state.nelnetExpanded;
+      patchForecastInPlace(state.forecast);
+    });
     document.getElementById("btn-open-add-debt")?.addEventListener("click", () => { state.addingDebt = !state.addingDebt; render(); });
     return true;
   }
@@ -1873,6 +1953,10 @@
         toast(`Payoff plan saved! Debt-free ${res.payoff_plan.debt_free_date}`);
         render();
       } catch (err) { toast(err.message); }
+    });
+    document.getElementById("fc-nelnet-group-row")?.addEventListener("click", () => {
+      state.nelnetExpanded = !state.nelnetExpanded;
+      if (!patchForecastInPlace(state.forecast)) render();
     });
     document.getElementById("btn-open-add-debt")?.addEventListener("click", () => { state.addingDebt = !state.addingDebt; render(); });
     document.getElementById("btn-cancel-debt")?.addEventListener("click", () => { state.addingDebt = false; render(); });
